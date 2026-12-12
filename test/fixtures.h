@@ -1,4 +1,4 @@
-// Fixtures copied from console/openpak-nro/source/ceiling_test.c: envelopes signed with the
+// Fixtures copied from switch-patcher/source/ceiling_test.c: envelopes signed with the
 // NRO test suite's throwaway key (seed 00 01 .. 1f), never the real ceiling key.
 #pragma once
 #include <stdint.h>

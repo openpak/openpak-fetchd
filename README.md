@@ -12,7 +12,7 @@ OpenPak's Switch Boot Updater.
 
 - Keeps the OpenPak block of the Atmosphere hosts files (`hosts/default.txt`, `hosts/emummc.txt`) in step with openpak.org.
 - Runs one cycle after the network comes up, then every 6 hours of uptime.
-- Verifies the signed ceiling and switch profile against a pinned Ed25519 key before it writes anything.
+- Verifies the ceiling against a pinned Ed25519 key and filters the HTTPS Switch profile through the allowed domain families.
 - Refuses a ceiling older than the last accepted one.
 - Writes only the marked OpenPak block, never creates the hosts block, and asks dns_mitm to reload.
 - Also writes `/atmosphere/config/openpak/ip_redirects.txt` from the signed ceiling's switch `ip_redirects` that name a title (one `<tcp|udp> <title> <from> <to>` line each), for the `bsd:u` MITM in the boot package. The updater and boot package support up to 120 redirects in an 8 KiB rules file. It is written only when its text changes and removed when the ceiling lists none; a game reads it at its next start.
@@ -24,6 +24,18 @@ Needs devkitPro with devkitA64 and libnx:
     export DEVKITPRO=/opt/devkitpro
     make            # produces openpak-fetchd.nsp (ExeFS)
     make test       # host side, no devkitPro
+
+## Testing automatic updates
+
+Run `make test` for the core checks and `./test/boot.sh` for a simulated boot.
+The boot test compiles the real entry point against host substitutes for libnx,
+using an isolated SD directory and signed test fixtures. It needs a C compiler
+with AddressSanitizer and UndefinedBehaviorSanitizer. It never contacts the network.
+The simulated stop file ends the loop after its first cycle. To prevent the
+first cycle, remove both the automatic and one-shot gates before booting.
+
+With switch-patcher checked out alongside this repository, `make test FETCHD_LIVE=1`
+also compares both clients against the live ceiling and profile using read-only requests.
 
 ## Docs
 
