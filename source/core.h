@@ -35,7 +35,8 @@ typedef struct {
 extern const fd_pinned_key *fd_keys;
 extern int fd_key_count;
 
-#define FD_IP_MAX 32   // switch ip redirects kept from a ceiling (ams_mitm's bsd mitm reads as many)
+#define FD_IP_MAX 120   // switch ip redirects kept from a ceiling (ams_mitm's bsd mitm reads as many)
+#define FD_IP_TEXT_CAP 0x2000  // matches the rule reader in ams_mitm
 
 // One signed ip redirect (the ceiling's "ip_redirects", docs/signed-ceiling.md): a title that dials
 // `from`, a hard-coded IPv4 address:port, is connected to `to` instead.

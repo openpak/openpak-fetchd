@@ -5,7 +5,7 @@
  * Every cycle: nifm connected -> resolve openpak.org (sfdnsres, original session) ->
  * bsdInitialize -> https (ssl service, system trust store) GET the signed ceiling and the
  * switch profile -> verify Ed25519 against the pinned key, rollback rule -> build the block
- * exactly as console/openpak-nro would -> rewrite ONLY the marked block of
+ * exactly as switch-patcher would -> rewrite ONLY the marked block of
  * /atmosphere/hosts/default.txt and emummc.txt (or, in dry mode, write the would-be block
  * to /atmosphere/openpak-fetchd/dry-block.txt) -> tell dns_mitm to reload (command 65000).
  * One cycle after the network is up, then one every 6 hours of uptime.
@@ -196,8 +196,10 @@ static void commit_sd(void) { fsdevCommitDevice("sdmc"); }
  * title. Written the same way as the hosts files: temp file, then rename. */
 #define IP_REDIRECTS_DIR  ATM "config/openpak"
 #define IP_REDIRECTS_PATH IP_REDIRECTS_DIR "/ip_redirects.txt"
-static char g_ip_text[0x1800];
-static char g_ip_old[0x1800];
+/* A max-length rule is 65 bytes including its newline. Keep room for the header and NUL. */
+_Static_assert(FD_IP_TEXT_CAP >= 96 + FD_IP_MAX * 65, "redirect file must fit all signed rules");
+static char g_ip_text[FD_IP_TEXT_CAP];
+static char g_ip_old[FD_IP_TEXT_CAP];
 
 static void update_ip_redirects(bool real) {
     size_t n = fd_ip_redirects_text(&g_ceil, g_ip_text, sizeof(g_ip_text));

@@ -227,12 +227,12 @@ endif
 
 #---------------------------------------------------------------------------------------
 # Host-side tests (no devkitPro): core_test always; nro_compare (byte-for-byte against
-# console/openpak-nro's own hosts.c) when the NRO sources and json-c/openssl are present.
+# switch-patcher's own hosts.c) when the NRO sources and json-c/openssl are present.
 # FETCHD_LIVE=1 also fetches the live signed envelope and profile (read-only GET) and runs
 # both checks on them. Binaries and downloads go to $(TESTDIR), never /tmp.
 #---------------------------------------------------------------------------------------
 TESTDIR ?= $(or $(TMPDIR),$(CURDIR)/test/out)
-NRO_SRC ?= $(CURDIR)/../openpak-nro/source
+NRO_SRC ?= $(CURDIR)/../switch-patcher/source
 .PHONY: test
 test:
 	@mkdir -p $(TESTDIR)/fetchd-test

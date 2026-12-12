@@ -83,6 +83,20 @@ static void test_ip_redirects(void) {
     CHECK(n > 0 && strstr(text, "\ntcp 0100C6800B934000 192.0.2.7:23001 203.0.113.10:22690\n") != NULL);
     CHECK(strstr(text, "192.0.2.8") == NULL);   // a rule without a title is not a console rule
     free(e);
+    // The production v18 ceiling has 74 entries. Exercise the full file budget
+    // with maximum-width IPv4 endpoints and a 19-digit version.
+    c.version = 9223372036854775807LL;
+    c.ip_count = FD_IP_MAX;
+    CHECK(c.ip_count >= 74);
+    for (int i = 0; i < c.ip_count; ++i) {
+        c.ip[i] = c.ip[0];
+        snprintf(c.ip[i].from, sizeof(c.ip[i].from), "255.255.255.%d:65535", 100+i);
+        strcpy(c.ip[i].to, "255.255.255.255:65535");
+    }
+    char full[FD_IP_TEXT_CAP];
+    size_t bytes = fd_ip_redirects_text(&c, full, sizeof(full));
+    CHECK(bytes > 0 && bytes < sizeof(full));
+    CHECK(fd_ip_redirects_text(&c, full, bytes) == 0);
     e = dupstr(ENV_V12_IP_BAD); CHECK(!fd_ceiling_verify(e, strlen(e), &c, err, sizeof(err))); free(e);
     e = dupstr(ENV_V12_IP_DUP); CHECK(!fd_ceiling_verify(e, strlen(e), &c, err, sizeof(err))); free(e);
     e = dupstr(ENV_V3);
@@ -453,7 +467,14 @@ static void test_live(const char *cpath, const char *ppath, const char *blockpat
     char *env = slurp(cpath, &cl);
     CHECK(env && prof);
     if (!env || !prof) return;
-    CHECK(fd_ceiling_check(env, cl, 0, &c, err, sizeof(err)));
+    bool accepted = fd_ceiling_check(env, cl, 0, &c, err, sizeof(err));
+    CHECK(accepted);
+    if (!accepted) {
+        fprintf(stderr, "live ceiling: %s\n", err);
+        free(prof);
+        free(env);
+        return;
+    }
     printf("  live ceiling: version %lld, %d switch families\n", c.version, c.count);
     free(env);
     // the same bytes must be refused once a higher version has been seen

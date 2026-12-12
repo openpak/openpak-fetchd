@@ -1,4 +1,4 @@
-// Cross-check: the block openpak-fetchd builds must equal, byte for byte, what console/openpak-nro's
+// Cross-check: the block openpak-fetchd builds must equal, byte for byte, what switch-patcher's
 // own code (hosts.c openpak_enable on an empty hosts file) writes for the same ceiling and profile.
 // Built only when the NRO sources and json-c/openssl are present (see Makefile).
 //   nro_compare                          fixture ceiling (NRO test key) + fixture profile
