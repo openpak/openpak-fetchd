@@ -344,8 +344,8 @@ static void test_conflicts(void) {
         "1.1.1.1 a.demonware.net\n"            // wildcard suffix: neutralised, before the block
         "1.1.1.1 demonware.net\n"              // apex
         "1.1.1.1 exact.example.com extra\n"    // exact name, more tokens after
-        "1.1.1.1 Exact.Example.com\n"          // case differs: untouched (matching is case-sensitive)
-        "1.1.1.1 A.DEMONWARE.NET\n"            // case differs: untouched
+        "1.1.1.1 Exact.Example.com\n"          // case differs: neutralised (dns_mitm is case-insensitive)
+        "1.1.1.1 A.DEMONWARE.NET\n"            // case differs: neutralised
         "  2.2.2.2\tb.demonware.net\r\n"       // leading blanks, tab, CRLF
         "1.1.1.1 exact.example.com.evil\n"     // longer name: untouched
         "1.1.1.1 notdemonware.net\n"           // not a subdomain of the family: untouched
@@ -358,9 +358,9 @@ static void test_conflicts(void) {
         "3.3.3.3 after.demonware.net\n"        // after the block: neutralised too
         "4.4.4.4 last.demonware.net";           // last line, no newline
     CHECK(fd_apply_block_ex(in, strlen(in), block, bl, NULL, out, sizeof(out), &ol, &neut, err, sizeof(err)) == FD_APPLY_OK);
-    CHECK(neut == 7);
+    CHECK(neut == 9);
     CHECK(strstr(out, "# keep\n#openpak-off# 1.1.1.1 a.demonware.net\n#openpak-off# 1.1.1.1 demonware.net\n#openpak-off# 1.1.1.1 exact.example.com extra\n"));
-    CHECK(strstr(out, "\n1.1.1.1 Exact.Example.com\n1.1.1.1 A.DEMONWARE.NET\n#openpak-off# "));
+    CHECK(strstr(out, "#openpak-off# 1.1.1.1 Exact.Example.com\n#openpak-off# 1.1.1.1 A.DEMONWARE.NET\n#openpak-off# "));
     CHECK(strstr(out, "#openpak-off#   2.2.2.2\tb.demonware.net\r\n"));
     CHECK(strstr(out, "\n1.1.1.1 exact.example.com.evil\n1.1.1.1 notdemonware.net\n1.1.1.1 other.example.org\n#1.1.1.1 c.demonware.net\n"));
     CHECK(strstr(out, "\n#openpak-off# 1.1.1.1 d.demonware.net\n\n") && !strstr(out, "#openpak-off# #openpak-off#"));
@@ -378,6 +378,21 @@ static void test_conflicts(void) {
     const char *pin = "1.1.1.1 q.nintendo.net\n1.1.1.1 nintendo.net\n# >>> openpak >>>\n# <<< openpak <<<\n";
     CHECK(fd_apply_block_ex(pin, strlen(pin), block, bl, "*.nintendo.net\nnintendo.net\n", out, sizeof(out), &ol, &neut, err, sizeof(err)) == FD_APPLY_OK && neut == 2);
     CHECK(fd_apply_block_ex(pin, strlen(pin), block, bl, NULL, out, sizeof(out), &ol, &neut, err, sizeof(err)) == FD_APPLY_OK && neut == 0);
+    // standard HATS / 90DNS wildcards (*nintendo.*, *nintendo.net, *nintendowifi.net) must be
+    // neutralised so they never intercept nncs1/nncs2; unrelated Nintendo regions stay untouched.
+    const char *hats =
+        "127.0.0.1 *nintendo.*\n"
+        "127.0.0.1 *nintendo.net\n"
+        "127.0.0.1 *nintendowifi.net\n"
+        "127.0.0.1 *nintendo-europe.com\n"
+        "127.0.0.1 *nintendoswitch.*\n"
+        "# >>> openpak >>>\n# <<< openpak <<<\n";
+    CHECK(fd_apply_block_ex(hats, strlen(hats), block, bl, "*.nintendo.net\nnintendo.net\n*.nintendowifi.net\nnintendowifi.net\n",
+                            out, sizeof(out), &ol, &neut, err, sizeof(err)) == FD_APPLY_OK && neut == 3);
+    CHECK(strstr(out, "#openpak-off# 127.0.0.1 *nintendo.*\n") &&
+          strstr(out, "#openpak-off# 127.0.0.1 *nintendo.net\n") &&
+          strstr(out, "#openpak-off# 127.0.0.1 *nintendowifi.net\n"));
+    CHECK(strstr(out, "\n127.0.0.1 *nintendo-europe.com\n127.0.0.1 *nintendoswitch.*\n"));
     // no block: nothing at all is touched
     CHECK(fd_apply_block_ex("1.1.1.1 a.demonware.net\n", 25, block, bl, NULL, out, sizeof(out), &ol, &neut, err, sizeof(err)) == FD_APPLY_NO_BLOCK && neut == 0);
 

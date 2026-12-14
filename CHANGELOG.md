@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.1.3 — 2026-12-14
+
+- hosts (`source/core.c`): match conflicting foreign hosts lines case-insensitively and neutralize broad wildcards (`*nintendo.*`, `*nintendo.net`, `*nintendowifi.net`, and anything catching `nncs1`/`nncs2`) so legacy hosts files never block NAT-check lookups.
+
 ## v0.1.1 — 2026-11-04
 
 - maintenance

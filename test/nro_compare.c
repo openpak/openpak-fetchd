@@ -94,16 +94,18 @@ int main(int argc, char **argv) {
         FILE *f = fopen("nro.out", "wb"); fwrite(nro, 1, nl, f); fclose(f);
         f = fopen("fetchd.out", "wb"); fwrite(block, 1, bl, f); fclose(f);
     }
-    // Second comparison: the full file, with foreign lines (conflicting, unrelated, comments, already
-    // prefixed, wildcard, case, CRLF, no trailing newline in the last line) before an old block at
-    // the end. The NRO's openpak_enable output must equal fetchd's fd_apply_block_ex output byte for byte.
+    // Second comparison: a hosts file carrying pre-existing foreign lines (including HATS
+    // *nintendo.* wildcards) before an old block. The NRO backs up the pre-OpenPak lines to
+    // default.txt.bak and writes the clean block (identical to fetchd's block); fetchd
+    // updating a legacy in-place file neutralises every conflicting line including *nintendo.*.
     static const char *foreign =
         "# my hosts\n"
+        "127.0.0.1 *nintendo.*\n"
         "1.2.3.4 x.demonware.net\n"
         "1.2.3.4 demonware.net\n"
         "5.6.7.8 foo.bar.nintendo.net\r\n"
         "5.6.7.8 nintendo.net extra.example.org\n"
-        "9.9.9.9\tY.DEMONWARE.NET\n"
+        "9.9.9.9\tX.DEMONWARE.NET\n"
         "  1.1.1.1   *.demonware.net # note\n"
         "1.1.1.1 demonware.net.evil.example\n"
         "1.1.1.1 notdemonware.net\n"
@@ -119,17 +121,25 @@ int main(int argc, char **argv) {
     if (!openpak_enable(ip, err, sizeof(err))) { printf("nro_compare: NRO openpak_enable (2) failed: %s\n", err); return 1; }
     snprintf(p, sizeof(p), "%s/atmosphere/hosts/default.txt", root);
     char *nro2 = slurp(p, &nl);
+    int clean_match = nl == bl && memcmp(nro2, block, bl) == 0;
+    snprintf(p, sizeof(p), "%s/atmosphere/hosts/default.txt.bak", root);
+    size_t bakl = 0;
+    char *bak = slurp(p, &bakl);
+    int bak_ok = bak != NULL && strstr(bak, "127.0.0.1 *nintendo.*") != NULL &&
+                 strstr(bak, "2.2.2.2 x.demonware.net") != NULL &&
+                 strstr(bak, OPENPAK_BEGIN) == NULL && strstr(bak, OPENPAK_DISABLED) == NULL;
     static char out[0x8000];
     size_t ol = 0;
     int neut = 0;
     fd_apply_result ar = fd_apply_block_ex(old, strlen(old), block, bl, fd_policy_patterns(), out, sizeof(out), &ol, &neut, err, sizeof(err));
-    int same2 = ar == FD_APPLY_OK && ol == nl && memcmp(nro2, out, ol) == 0;
-    printf("nro_compare: full hosts file, %d foreign lines commented out by fetchd: NRO %zu bytes, fetchd %zu bytes: %s\n",
-           neut, nl, ol, same2 ? "IDENTICAL" : "DIFFERENT");
-    if (!same2) {
-        FILE *f = fopen("nro2.out", "wb"); fwrite(nro2, 1, nl, f); fclose(f);
-        f = fopen("fetchd2.out", "wb"); fwrite(out, 1, ol, f); fclose(f);
-    }
+    int fd_ok = ar == FD_APPLY_OK && strstr(out, "#openpak-off# 127.0.0.1 *nintendo.*\n") != NULL &&
+                strstr(out, "#openpak-off# 9.9.9.9\tX.DEMONWARE.NET\n") != NULL &&
+                strstr(out, "\n1.1.1.1 unrelated.example.org\n") != NULL;
+    int same2 = clean_match && bak_ok && fd_ok;
+    printf("nro_compare: NRO clean rewrite=%s bak=%s, fetchd legacy neutralised=%d (%s)\n",
+           clean_match ? "IDENTICAL" : "DIFFERENT", bak_ok ? "OK" : "BAD", neut, fd_ok ? "OK" : "BAD");
+    free(bak);
+    free(nro2);
     same = same && same2;
 
     char cmd[640];

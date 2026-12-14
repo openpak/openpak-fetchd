@@ -647,10 +647,38 @@ static int locate_block(const char *in, size_t inlen, const char **begin, const 
 
 // ---- conflicting foreign lines (hosts.c line_targets_ours / neutralize_conflicts) ----------
 
-// True when a hosts line redirects one of the managed names. Same rules as the NRO: only the
-// first hostname after the address is looked at, '#' lines and blank lines never match,
-// "*.suffix" patterns match by case-sensitive suffix, plain names match exactly up to
-// whitespace/end of line. The NRO reads at most 511 bytes of a line; so does this.
+static char ascii_lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+}
+
+// Case-insensitive glob matching (Atmosphere's dns_mitm matches hostnames case-insensitively).
+static bool fd_glob_ci(const char *pattern, const char *string) {
+    const char *w = NULL, *s = NULL;
+    for (;;) {
+        if (!*string) {
+            if (!*pattern || *pattern == '*') return true;
+            if (!s || !*s) return false;
+            string = s++; pattern = w; continue;
+        }
+        if (ascii_lower(*pattern) != ascii_lower(*string)) {
+            if (*pattern == '*') { w = ++pattern; s = string; if (*pattern) continue; return true; }
+            if (w) { string++; continue; }
+            return false;
+        }
+        pattern++; string++;
+    }
+}
+
+static bool catches_nat_check_ci(const char *pattern) {
+    for (size_t i = 0; i < sizeof(NAT_CHECK_NAMES) / sizeof(*NAT_CHECK_NAMES); i++)
+        if (fd_glob_ci(pattern, NAT_CHECK_NAMES[i])) return true;
+    return false;
+}
+
+// True when a hosts line redirects one of the managed names or catches a NAT-check name.
+// Matches case-insensitively and in both directions so broad foreign wildcards like
+// "127.0.0.1 *nintendo.*" or "127.0.0.1 *nintendowifi.net" are neutralized instead of
+// intercepting names our block leaves to real DNS (such as nncs1/nncs2).
 static bool line_targets_ours(const char *ln, size_t ll, const char *pats) {
     char line[512];
     size_t copy = ll < sizeof(line) - 1 ? ll : sizeof(line) - 1;
@@ -663,15 +691,28 @@ static bool line_targets_ours(const char *ln, size_t ll, const char *pats) {
     while (*host && *host != ' ' && *host != '\t') host++;
     while (*host == ' ' || *host == '\t') host++;
     if (!*host) return false;
+    size_t hl = strcspn(host, " \t\r\n#");
+    if (hl == 0 || hl >= HOST_MAX) return false;
+    char hbuf[HOST_MAX];
+    memcpy(hbuf, host, hl);
+    hbuf[hl] = '\0';
+    if (catches_nat_check_ci(hbuf)) return true;
     for (const char *pat = pats; *pat;) {
         size_t pl = strcspn(pat, "\n");
-        if (pat[0] == '*') {
-            const char *suffix = pat + 1;
-            size_t sl = pl - 1, hl = strcspn(host, " \t\r\n");
-            if (hl >= sl && strncmp(host + hl - sl, suffix, sl) == 0) return true;
-        } else if (pl && strncmp(host, pat, pl) == 0) {
-            char after = host[pl];
-            if (after == '\0' || after == ' ' || after == '\t' || after == '\r' || after == '\n') return true;
+        if (pl > 0 && pl < HOST_MAX) {
+            char pbuf[HOST_MAX];
+            memcpy(pbuf, pat, pl);
+            pbuf[pl] = '\0';
+            if (fd_glob_ci(pbuf, hbuf)) return true;
+            if (pbuf[0] == '*' && pbuf[1] == '.') {
+                // Broad foreign pattern (e.g. "*nintendo.*", "*nintendowifi.net", "*")
+                // matching the family apex or a subdomain under it.
+                char sample[HOST_MAX + 2];
+                snprintf(sample, sizeof(sample), "a%s", pbuf + 1);
+                if (fd_glob_ci(hbuf, pbuf + 2) || fd_glob_ci(hbuf, sample)) return true;
+            } else if (fd_glob_ci(hbuf, pbuf)) {
+                return true;
+            }
         }
         pat += pl + (pat[pl] ? 1 : 0);
     }
