@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.1.4 — 2026-12-17
+
+- hosts (`source/core.c`): emit `*.nintendo.net` directly and stop dropping the `nncs2-lp1.n.n.srv.nintendo.net` override now that OpenPak's `ams_mitm` fixes Atmosphère's `dns_mitm` UDP protocol handling (`SOCK_DGRAM` -> `IPPROTO_UDP`) and `%` environment-placeholder expansion. Routes all `*.nintendo.net` and both NAT-check servers directly to OpenPak's `nn-nncs` responders (`145.241.199.19` and `145.241.228.207`), preventing NAT Type F on consoles with 90DNS or router/Pi-hole Nintendo blocklists.
+
 ## v0.1.3 — 2026-12-14
 
 - hosts (`source/core.c`): match conflicting foreign hosts lines case-insensitively and neutralize broad wildcards (`*nintendo.*`, `*nintendo.net`, `*nintendowifi.net`, and anything catching `nncs1`/`nncs2`) so legacy hosts files never block NAT-check lookups.

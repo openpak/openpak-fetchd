@@ -150,10 +150,9 @@ static void test_block(void) {
     CHECK(strncmp(block, FD_BEGIN "\n", strlen(FD_BEGIN) + 1) == 0);
     CHECK(strcmp(block + bl - strlen(FD_END) - 1, FD_END "\n") == 0);
     CHECK(strcmp(st.server, "198.51.100.7") == 0);
-    CHECK(strstr(block, "198.51.100.7 *.s.n.srv.nintendo.net\n") != NULL);   // the nintendo.net split
-    CHECK(strstr(block, " *.nintendo.net\n") == NULL);                        // replaced by its services
+    CHECK(strstr(block, "198.51.100.7 *.nintendo.net\n") != NULL);            // whole family redirected
     CHECK(strstr(block, "198.51.100.7 nintendo.net\n") != NULL);              // apex
-    CHECK(strstr(block, "nncs2-lp1") == NULL);                                // NAT check never redirected
+    CHECK(strstr(block, "203.0.113.9 nncs2-lp1.n.n.srv.nintendo.net\n") > strstr(block, "198.51.100.7 *.nintendo.net\n"));
     CHECK(strstr(block, "newfamily") == NULL && strstr(block, "evil.example") == NULL);
     CHECK(strstr(st.dropped, ".newfamily.org") && strstr(st.dropped, "bad name.nintendo.net"));
     CHECK(strstr(block, "x.com") == NULL);                                    // injected line dropped
@@ -188,7 +187,7 @@ static void test_block(void) {
 
     // too small a buffer is an error, not a truncated block
     prof = dupstr(PROFILE);
-    CHECK(!fd_build_block(prof, strlen(PROFILE), &c, NULL, block, 200, &bl, &st, err, sizeof(err)));
+    CHECK(!fd_build_block(prof, strlen(PROFILE), &c, NULL, block, 80, &bl, &st, err, sizeof(err)));
     free(prof);
 }
 

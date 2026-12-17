@@ -472,22 +472,9 @@ static const char *const NAT_CHECK_NAMES[] = {
     "nncs1-%.n.n.srv.nintendo.net", "nncs2-%.n.n.srv.nintendo.net",
     "nncs1-lp1.n.n.srv.nintendo.net", "nncs2-lp1.n.n.srv.nintendo.net",
 };
-static bool catches_nat_check(const char *pattern) {
-    for (size_t i = 0; i < sizeof(NAT_CHECK_NAMES) / sizeof(*NAT_CHECK_NAMES); i++)
-        if (fd_glob(pattern, NAT_CHECK_NAMES[i])) return true;
-    return false;
-}
-static const char *const NINTENDO_NET_SPLIT[] = {
-    "*.s.n.srv", "*.p.srv", "*.ndas.srv", "*.frs.srv", "*.znc.srv", "*.acbaa.srv", "*.ctest.srv",
-    "*.penne.srv", "*.vermillion.srv", "*.savanna.srv", "*.dg.srv", "*.er.srv", "*.scsi.srv",
-    "*.npln.srv", "*.pctl.srv", "*.npns.srv", "*.five", "*.d4c", "*.cdn", "*.eshop", "*.op2",
-    "*.dragons", "*.nso", "*.sun",
-};
-#define SPLIT_COUNT (sizeof(NINTENDO_NET_SPLIT) / sizeof(*NINTENDO_NET_SPLIT))
 
-// The hostnames the profile manages, exactly the policy rules the NRO's line_targets_ours walks
-// (before the nintendo.net split and the NAT-check exclusion), one per line. Filled by
-// fd_build_block; conflict neutralisation matches foreign lines against it.
+// The hostnames the profile manages, exactly the policy rules the NRO's line_targets_ours walks,
+// one per line. Filled by fd_build_block; conflict neutralisation matches foreign lines against it.
 #define FD_PAT_MAX 0x6000
 static char g_pat[FD_PAT_MAX];
 static size_t g_patn;
@@ -512,19 +499,9 @@ static void put(outbuf *o, const char *fmt, ...) {
     if (w < 0 || (size_t)w >= o->cap - o->n) o->over = true; else o->n += (size_t)w;
 }
 
-// One rule as hosts.c effective_rules would write it: the nintendo.net family becomes its
-// services, anything dns_mitm would answer for the NAT-check names is skipped, the rest is a
-// plain "<address> <host>" line.
+// One rule as hosts.c effective_rules writes it: wildcards/exact first, overrides last.
 static void emit_rule(outbuf *o, const char *ip, const char *host, const char *addr) {
     pat_add(host);
-    if (strcmp(host, "*.nintendo.net") == 0) {
-        for (size_t k = 0; k < SPLIT_COUNT; k++) {
-            put(o, "%s %s.nintendo.net\n", addr[0] ? addr : ip, NINTENDO_NET_SPLIT[k]);
-            o->lines++;
-        }
-        return;
-    }
-    if (catches_nat_check(host)) return;
     put(o, "%s %s\n", addr[0] ? addr : ip, host);
     o->lines++;
 }
