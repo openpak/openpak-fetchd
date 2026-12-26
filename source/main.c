@@ -43,16 +43,23 @@
 #include <switch/services/bsd.h>
 #include <switch/services/sfdnsres.h>
 #include "core.h"
+#include "nro.h"
 
 #define ATM "sdmc:/atmosphere/"
+#define SD_ROOT       "sdmc:"
 #define LOG_PATH      ATM "openpak-fetchd.log"
 #define RUNNING_PATH  ATM "openpak-fetchd.running"
 #define STATE_DIR     ATM "openpak-fetchd"
 #define VERSION_PATH  STATE_DIR "/ceiling.version"
 #define DRYBLOCK_PATH STATE_DIR "/dry-block.txt"
+#define NRO_PROBE_WAKE STATE_DIR "/nro.probe"
+#define NRO_CLAIM_WAKE STATE_DIR "/nro.claim"
+#define STORE_DIR     "sdmc:/switch/.openpak-store"
+#define NRO_MAN_DIR   STORE_DIR "/nro"
 #define NRO_VERSION   "sdmc:/switch/openpak/ceiling.version"   /* read only: the NRO's own floor */
 #define SERVER_TXT    "sdmc:/switch/openpak/server.txt"        /* read only: the user's address */
 #define HOST          "openpak.org"
+#define SHOP_HOST     "hac.lp1.savanna.srv.nintendo.net"
 #define PATH_CEILING  "/api/v1/network/ceiling"
 #define PATH_PROFILE  "/api/v1/network/profile?platform=switch"
 #define RESP_MAX      0x8000
@@ -96,9 +103,11 @@ void __appExit(void) {
    (tmemCreate): the v2 hardware run died there with Libnx OutOfMemory. 0x28000 keeps it static. */
 static u8   g_bsd_tmem[0x28000] __attribute__((aligned(0x1000)));
 static u8   g_hostent[0x400];
-static char g_req[256];
+static char g_req[512];
 static char g_resp[RESP_MAX + 1];
 static char g_block[0x6000];
+static u8   g_nro_io[FD_NRO_IO_BUF_SIZE];
+static fd_nro_page g_nro_page;
 static fd_ceiling g_ceil;
 static u8 g_addrs[8][4];
 static int g_naddr;
@@ -243,15 +252,18 @@ static int connect_ip(const u8 ip[4], u16 port) {
     return fd;
 }
 
-/* One https GET over a fresh ssl context. On success g_resp holds the response; the body
-   (and its length) is located (200 only). */
-static bool https_get(const char *path, char **body, size_t *blen) {
+/* One https request (GET or POST) over a fresh ssl context. On success g_resp holds the
+   response; status, body and length are returned. */
+static bool https_req(const char *host, const char *method, const char *path,
+                      const char *req_body, size_t req_len,
+                      int *out_status, char **body, size_t *blen) {
     SslContext ctx; SslConnection conn;
     int have_ctx = 0, have_conn = 0, sfd = -1, ssl_fd = -1;
     bool ok = false;
     u32 total = 0;
     Result rc;
     *body = NULL; *blen = 0;
+    if (out_status) *out_status = 0;
 
     lg("tls: call sslCreateContext(Auto)");
     rc = sslCreateContext(&ctx, SslVersion_Auto);
@@ -274,8 +286,8 @@ static bool https_get(const char *path, char **body, size_t *blen) {
     rc = sslConnectionSetSocketDescriptor(&conn, sfd, &ssl_fd);
     lg("tls: SetSocketDescriptor rc=0x%x fd=%d", rc, ssl_fd);
     if (R_FAILED(rc)) goto done;
-    lg("tls: call sslConnectionSetHostName(%s)", HOST);
-    rc = sslConnectionSetHostName(&conn, HOST, (u32)strlen(HOST));
+    lg("tls: call sslConnectionSetHostName(%s)", host);
+    rc = sslConnectionSetHostName(&conn, host, (u32)strlen(host));
     lg("tls: SetHostName rc=0x%x", rc);
     if (R_FAILED(rc)) goto done;
     rc = sslConnectionSetIoMode(&conn, SslIoMode_Blocking);
@@ -293,14 +305,34 @@ static bool https_get(const char *path, char **body, size_t *blen) {
         }
     }
     {
-        int n = snprintf(g_req, sizeof(g_req),
-                         "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: openpak-fetchd/2\r\nAccept: application/json\r\n"
-                         "Accept-Encoding: identity\r\nConnection: close\r\n\r\n", path, HOST);
+        int n;
+        if (req_body && req_len > 0) {
+            n = snprintf(g_req, sizeof(g_req),
+                         "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: openpak-fetchd/3\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n"
+                         "Accept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+                         method, path, host, req_len);
+        } else {
+            n = snprintf(g_req, sizeof(g_req),
+                         "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: openpak-fetchd/3\r\n"
+                         "Accept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+                         method, path, host);
+        }
+        if (n <= 0 || (size_t)n >= sizeof(g_req)) { lg("tls: request header too long"); goto done; }
         u32 wr = 0;
-        lg("tls: call sslConnectionWrite(%d bytes) GET %s", n, path);
+        lg("tls: call sslConnectionWrite(%d bytes) %s %s", n, method, path);
         rc = sslConnectionWrite(&conn, g_req, (u32)n, &wr);
         lg("tls: Write rc=0x%x bytes=%u", rc, wr);
         if (R_FAILED(rc)) goto done;
+        if (req_body && req_len > 0) {
+            size_t sent = 0;
+            while (sent < req_len) {
+                u32 bw = 0;
+                rc = sslConnectionWrite(&conn, req_body + sent, (u32)(req_len - sent), &bw);
+                if (R_FAILED(rc) || bw == 0) goto done;
+                sent += bw;
+            }
+        }
         while (total < RESP_MAX) {
             u32 rd = 0, ev = 0;
             rc = sslConnectionPoll(&conn, SslPollEvent_Read, &ev, 15000);
@@ -317,10 +349,146 @@ static bool https_get(const char *path, char **body, size_t *blen) {
         if (total >= RESP_MAX) { lg("tls: response larger than %d bytes, refused", RESP_MAX); goto done; }
         if (!fd_http_body(g_resp, total, &status, body, blen, err, sizeof(err))) { lg("tls: %s", err); goto done; }
         lg("tls: response total=%u status=%d body_bytes=%zu", total, status, *blen);
-        ok = status == 200 && *blen > 0;
+        if (out_status) *out_status = status;
+        ok = status == 200;
         if (!ok) *body = NULL;
     }
 done:
+    if (have_conn) sslConnectionClose(&conn);
+    if (ssl_fd >= 0) bsdClose(ssl_fd);
+    if (sfd >= 0 && sfd != ssl_fd) bsdClose(sfd);
+    if (have_ctx) sslContextClose(&ctx);
+    return ok;
+}
+
+static bool https_get(const char *path, char **body, size_t *blen) {
+    int st = 0;
+    return https_req(HOST, "GET", path, NULL, 0, &st, body, blen) && *blen > 0;
+}
+
+/* Stream one raw file from SHOP_HOST into "<dst>.opktmp", verifying exact size and SHA-256
+   on the fly with g_nro_io, then atomically rename to <dst>. */
+static bool https_stream_file(const char *path, const char *dst, int64_t expected_size,
+                              const char *expected_sha256, bool *canceled, char *err, int errlen) {
+    SslContext ctx; SslConnection conn;
+    int have_ctx = 0, have_conn = 0, sfd = -1, ssl_fd = -1;
+    FILE *out = NULL;
+    char tmp[540];
+    bool ok = false;
+    Result rc;
+    *canceled = false;
+
+    if (snprintf(tmp, sizeof(tmp), "%s.opktmp", dst) >= (int)sizeof(tmp)) {
+        snprintf(err, (size_t)errlen, "path too long");
+        return false;
+    }
+    rc = sslCreateContext(&ctx, SslVersion_Auto);
+    if (R_FAILED(rc)) { snprintf(err, (size_t)errlen, "ssl context failed"); goto done; }
+    have_ctx = 1;
+    rc = sslContextCreateConnection(&ctx, &conn);
+    if (R_FAILED(rc)) { snprintf(err, (size_t)errlen, "ssl conn failed"); goto done; }
+    have_conn = 1;
+    for (int pass = 0; pass < 2 && sfd < 0; pass++)
+        for (int i = 0; i < g_naddr && sfd < 0; i++) {
+            u8 ip[4];
+            for (int k = 0; k < 4; k++) ip[k] = pass == 0 ? g_addrs[i][3 - k] : g_addrs[i][k];
+            sfd = connect_ip(ip, 443);
+        }
+    if (sfd < 0) { snprintf(err, (size_t)errlen, "tcp connect failed"); goto done; }
+    rc = sslConnectionSetSocketDescriptor(&conn, sfd, &ssl_fd);
+    if (R_FAILED(rc)) { snprintf(err, (size_t)errlen, "ssl set fd failed"); goto done; }
+    rc = sslConnectionSetHostName(&conn, SHOP_HOST, (u32)strlen(SHOP_HOST));
+    if (R_FAILED(rc)) { snprintf(err, (size_t)errlen, "ssl set host failed"); goto done; }
+    rc = sslConnectionSetIoMode(&conn, SslIoMode_Blocking);
+    if (R_FAILED(rc)) { snprintf(err, (size_t)errlen, "ssl io mode failed"); goto done; }
+    {
+        u32 hs = 0, certs = 0;
+        rc = sslConnectionDoHandshake(&conn, &hs, &certs, NULL, 0);
+        if (R_FAILED(rc)) { snprintf(err, (size_t)errlen, "tls handshake failed"); goto done; }
+    }
+    {
+        int n = snprintf(g_req, sizeof(g_req),
+                         "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: openpak-fetchd/3\r\n"
+                         "Accept-Encoding: identity\r\nConnection: close\r\n\r\n",
+                         path, SHOP_HOST);
+        u32 wr = 0;
+        rc = sslConnectionWrite(&conn, g_req, (u32)n, &wr);
+        if (R_FAILED(rc)) { snprintf(err, (size_t)errlen, "tls write failed"); goto done; }
+    }
+
+    size_t hdr_len = 0;
+    char *body_start = NULL;
+    while (hdr_len < sizeof(g_nro_io) - 1) {
+        u32 rd = 0, ev = 0;
+        rc = sslConnectionPoll(&conn, SslPollEvent_Read, &ev, 30000);
+        if (R_FAILED(rc)) { snprintf(err, (size_t)errlen, "read timeout"); goto done; }
+        rc = sslConnectionRead(&conn, (char *)g_nro_io + hdr_len, (u32)(sizeof(g_nro_io) - 1 - hdr_len), &rd);
+        if (R_FAILED(rc) || rd == 0) { snprintf(err, (size_t)errlen, "truncated headers"); goto done; }
+        hdr_len += rd;
+        g_nro_io[hdr_len] = 0;
+        body_start = strstr((char *)g_nro_io, "\r\n\r\n");
+        if (body_start) { body_start += 4; break; }
+    }
+    if (!body_start) { snprintf(err, (size_t)errlen, "oversize http headers"); goto done; }
+
+    int status = 0;
+    if (strncmp((char *)g_nro_io, "HTTP/1.", 7) != 0 || sscanf((char *)g_nro_io + 9, "%d", &status) != 1) {
+        snprintf(err, (size_t)errlen, "bad http status");
+        goto done;
+    }
+    if (status == 409) { *canceled = true; snprintf(err, (size_t)errlen, "canceled"); goto done; }
+    if (status != 200) { snprintf(err, (size_t)errlen, "http %d", status); goto done; }
+
+    out = fopen(tmp, "wb");
+    if (!out) { snprintf(err, (size_t)errlen, "cannot open temp file"); goto done; }
+
+    fd_sha256_ctx sha;
+    fd_sha256_init(&sha);
+    int64_t got = 0;
+    size_t init_body = hdr_len - (size_t)(body_start - (char *)g_nro_io);
+    if (init_body > 0) {
+        if ((int64_t)init_body > expected_size) init_body = (size_t)expected_size;
+        if (fwrite(body_start, 1, init_body, out) != init_body) {
+            snprintf(err, (size_t)errlen, "sd write failed"); goto done;
+        }
+        fd_sha256_update(&sha, (const uint8_t *)body_start, init_body);
+        got += (int64_t)init_body;
+    }
+    while (got < expected_size) {
+        u32 rd = 0, ev = 0;
+        rc = sslConnectionPoll(&conn, SslPollEvent_Read, &ev, 30000);
+        if (R_FAILED(rc)) { snprintf(err, (size_t)errlen, "stream timeout"); goto done; }
+        u32 want = (u32)((expected_size - got) < (int64_t)sizeof(g_nro_io) ? (expected_size - got) : (int64_t)sizeof(g_nro_io));
+        rc = sslConnectionRead(&conn, (char *)g_nro_io, want, &rd);
+        if (R_FAILED(rc) || rd == 0) { snprintf(err, (size_t)errlen, "stream truncated"); goto done; }
+        if (fwrite(g_nro_io, 1, rd, out) != rd) { snprintf(err, (size_t)errlen, "sd write failed"); goto done; }
+        fd_sha256_update(&sha, g_nro_io, rd);
+        got += (int64_t)rd;
+    }
+    if (fflush(out) != 0 || fclose(out) != 0) {
+        out = NULL;
+        snprintf(err, (size_t)errlen, "sd flush failed");
+        goto done;
+    }
+    out = NULL;
+
+    uint8_t digest[32];
+    char hex[65];
+    fd_sha256_final(&sha, digest);
+    fd_sha256_hex(digest, hex);
+    if (strcmp(hex, expected_sha256) != 0) {
+        snprintf(err, (size_t)errlen, "sha256 mismatch");
+        goto done;
+    }
+    remove(dst);
+    if (rename(tmp, dst) != 0) {
+        snprintf(err, (size_t)errlen, "rename failed");
+        goto done;
+    }
+    ok = true;
+done:
+    if (out) fclose(out);
+    if (!ok) remove(tmp);
     if (have_conn) sslConnectionClose(&conn);
     if (ssl_fd >= 0) bsdClose(ssl_fd);
     if (sfd >= 0 && sfd != ssl_fd) bsdClose(sfd);
@@ -493,6 +661,239 @@ out:
     return !transient;
 }
 
+/* ---- NRO (Homebrew Menu) wake handler ------------------------------------------------- */
+
+static bool read_wake_token(const char *path, char out[33]) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    char buf[64] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    remove(path);
+    commit_sd();
+    while (n > 0 && (buf[n - 1] == '\r' || buf[n - 1] == '\n' || buf[n - 1] == ' ')) buf[--n] = '\0';
+    if (!fd_nro_hex_valid(buf, 32)) return false;
+    memcpy(out, buf, 33);
+    return true;
+}
+
+static bool resolve_shop_ip(void) {
+    char server[64] = {0};
+    FILE *f = fopen(SERVER_TXT, "rb");
+    if (f) {
+        if (fgets(server, sizeof(server), f)) server[strcspn(server, "\r\n")] = '\0';
+        fclose(f);
+    }
+    uint8_t ip[4];
+    if (fd_nro_parse_ipv4(server, ip)) {
+        // Store in reversed byte order so pass 0 of connect_ip connects directly.
+        for (int k = 0; k < 4; k++) g_addrs[0][3 - k] = ip[k];
+        g_naddr = 1;
+        return true;
+    }
+    return resolve();
+}
+
+static void post_nro_status(const char *claim, const char *state, int done_files, int total_files,
+                            int64_t done_bytes, int64_t total_bytes, const char *err_msg) {
+    char path[160], payload[384];
+    snprintf(path, sizeof(path), "/ashigaru/api/v1/nro-fetchd/claim/%s/status", claim);
+    char safe_err[128] = {0};
+    if (err_msg) {
+        size_t j = 0;
+        for (size_t i = 0; err_msg[i] && j + 1 < sizeof(safe_err); i++) {
+            char c = err_msg[i];
+            if (c == '"' || c == '\\' || (unsigned char)c < 0x20) c = ' ';
+            safe_err[j++] = c;
+        }
+    }
+    int n = snprintf(payload, sizeof(payload),
+                     "{\"state\":\"%s\",\"done_files\":%d,\"total_files\":%d,"
+                     "\"done_bytes\":%lld,\"total_bytes\":%lld,\"error\":\"%s\"}",
+                     state, done_files, total_files,
+                     (long long)done_bytes, (long long)total_bytes, safe_err);
+    if (n <= 0 || (size_t)n >= sizeof(payload)) return;
+    int st = 0;
+    char *body = NULL; size_t blen = 0;
+    https_req(SHOP_HOST, "POST", path, payload, (size_t)n, &st, &body, &blen);
+}
+
+static void run_nro_probe(const char *probe_id) {
+    char path[128];
+    snprintf(path, sizeof(path), "/ashigaru/api/v1/nro-fetchd/probe/%s", probe_id);
+    size_t n = fd_nro_build_probe_json(NRO_MAN_DIR, g_block, sizeof(g_block));
+    if (n == 0) return;
+    int st = 0;
+    char *body = NULL; size_t blen = 0;
+    bool ok = https_req(SHOP_HOST, "POST", path, g_block, n, &st, &body, &blen);
+    lg("nro probe %.8s -> status=%d ok=%d", probe_id, st, ok ? 1 : 0);
+}
+
+static void run_nro_claim(const char *claim) {
+    char path[160], err[160] = {0};
+    int st = 0;
+    char *body = NULL; size_t blen = 0;
+
+    snprintf(path, sizeof(path), "/ashigaru/api/v1/nro-fetchd/claim/%s/manifest?offset=0&limit=%d",
+             claim, FD_NRO_PAGE_MAX);
+    if (!https_req(SHOP_HOST, "GET", path, NULL, 0, &st, &body, &blen)) {
+        lg("nro claim %.8s manifest fetch failed status=%d", claim, st);
+        if (st != 409) post_nro_status(claim, "failed", 0, 0, 0, 0, "manifest fetch failed");
+        return;
+    }
+    if (!fd_nro_parse_manifest(body, blen, &g_nro_page, err, sizeof(err))) {
+        lg("nro claim %.8s manifest invalid: %s", claim, err);
+        post_nro_status(claim, "failed", 0, 0, 0, 0, err);
+        return;
+    }
+
+    char tid[17];
+    memcpy(tid, g_nro_page.title_id, 17);
+    if (strcmp(g_nro_page.action, "uninstall") == 0) {
+        int removed = 0;
+        bool uok = fd_nro_uninstall_local(SD_ROOT, STORE_DIR, tid, &removed, err, sizeof(err));
+        commit_sd();
+        lg("nro uninstall %s ok=%d removed=%d", tid, uok ? 1 : 0, removed);
+        post_nro_status(claim, uok ? "completed" : "failed", removed, removed, 0, 0, uok ? "" : err);
+        return;
+    }
+
+    int total_files = g_nro_page.total_files;
+    int64_t total_bytes = g_nro_page.total_bytes;
+    uint32_t ver = g_nro_page.version;
+    char stamp[65], bin_path[FD_NRO_PATH_MAX + 1];
+    memcpy(stamp, g_nro_page.stamp, 65);
+    snprintf(bin_path, sizeof(bin_path), "%s", g_nro_page.binary_path);
+
+    mkdir("sdmc:/switch", 0777);
+    mkdir(STORE_DIR, 0777);
+    mkdir(NRO_MAN_DIR, 0777);
+
+    char man_tmp[512], man_dst[512], stamp_dst[512];
+    snprintf(man_tmp, sizeof(man_tmp), "%s/%s.manifest.tmp", NRO_MAN_DIR, tid);
+    snprintf(man_dst, sizeof(man_dst), "%s/%s.manifest", NRO_MAN_DIR, tid);
+    snprintf(stamp_dst, sizeof(stamp_dst), "%s/%s.stamp", STORE_DIR, tid);
+
+    FILE *mf = fopen(man_tmp, "wb");
+    if (!mf) {
+        post_nro_status(claim, "failed", 0, total_files, 0, total_bytes, "cannot create manifest");
+        return;
+    }
+    fprintf(mf, "V %d\nT %s\nR %u\nS %s\nB %s\n", FD_NRO_PROTOCOL, tid, ver, stamp, bin_path);
+
+    int done_files = 0;
+    int64_t done_bytes = 0, last_report_bytes = 0;
+    int last_report_files = 0;
+    bool canceled = false, failed = false;
+    int offset = 0;
+
+    for (;;) {
+        if (offset > 0) {
+            snprintf(path, sizeof(path), "/ashigaru/api/v1/nro-fetchd/claim/%s/manifest?offset=%d&limit=%d",
+                     claim, offset, FD_NRO_PAGE_MAX);
+            if (!https_req(SHOP_HOST, "GET", path, NULL, 0, &st, &body, &blen)) {
+                if (st == 409) canceled = true;
+                else { failed = true; snprintf(err, sizeof(err), "manifest page %d failed", offset); }
+                break;
+            }
+            if (!fd_nro_parse_manifest(body, blen, &g_nro_page, err, sizeof(err))) {
+                failed = true;
+                break;
+            }
+        }
+        for (int i = 0; i < g_nro_page.count; i++) {
+            const fd_nro_file *f = &g_nro_page.files[i];
+            char dst[512];
+            snprintf(dst, sizeof(dst), "%s/%s", SD_ROOT, f->path);
+            if (!fd_nro_mkdirs_for(SD_ROOT, f->path)) {
+                failed = true;
+                snprintf(err, sizeof(err), "mkdir failed");
+                break;
+            }
+            if (!(f->preserve && file_exists(dst))) {
+                char fpath[160];
+                snprintf(fpath, sizeof(fpath), "/ashigaru/api/v1/nro-fetchd/claim/%s/file/%d", claim, f->index);
+                if (!https_stream_file(fpath, dst, f->size, f->sha256, &canceled, err, sizeof(err))) {
+                    failed = !canceled;
+                    break;
+                }
+            }
+            fprintf(mf, "P %d %s\n", f->preserve ? 1 : 0, f->path);
+            done_files++;
+            done_bytes += f->size;
+            if (done_files - last_report_files >= 4 || done_bytes - last_report_bytes >= (1 << 20)) {
+                post_nro_status(claim, "downloading", done_files, total_files, done_bytes, total_bytes, "");
+                last_report_files = done_files;
+                last_report_bytes = done_bytes;
+            }
+        }
+        if (failed || canceled || !g_nro_page.has_more) break;
+        offset += g_nro_page.count;
+    }
+
+    if (fflush(mf) != 0 || fclose(mf) != 0) {
+        failed = true;
+        snprintf(err, sizeof(err), "manifest write failed");
+    }
+    if (!failed && !canceled) {
+        remove(man_dst);
+        rename(man_tmp, man_dst);
+        write_plain(stamp_dst, stamp, strlen(stamp));
+        commit_sd();
+        lg("nro install %s completed (%d files, %lld bytes)", tid, done_files, (long long)done_bytes);
+        post_nro_status(claim, "completed", done_files, total_files, done_bytes, total_bytes, "");
+    } else {
+        remove(man_tmp);
+        commit_sd();
+        if (canceled) {
+            lg("nro install %s canceled", tid);
+            post_nro_status(claim, "canceled", done_files, total_files, done_bytes, total_bytes, "");
+        } else {
+            lg("nro install %s failed: %s", tid, err);
+            post_nro_status(claim, "failed", done_files, total_files, done_bytes, total_bytes, err);
+        }
+    }
+}
+
+static void check_nro_wakes(void) {
+    char probe_id[33] = {0}, claim_tok[33] = {0};
+    bool has_probe = read_wake_token(NRO_PROBE_WAKE, probe_id);
+    bool has_claim = read_wake_token(NRO_CLAIM_WAKE, claim_tok);
+    if (!has_probe && !has_claim) return;
+
+    NifmInternetConnectionType t = 0; NifmInternetConnectionStatus s = 0; u32 str = 0;
+    if (R_FAILED(nifmGetInternetConnectionStatus(&t, &str, &s)) || s != NifmInternetConnectionStatus_Connected) {
+        lg("nro wake ignored: not connected");
+        return;
+    }
+    if (!resolve_shop_ip()) {
+        lg("nro wake: could not resolve shop host");
+        return;
+    }
+
+    BsdInitConfig cfg = *bsdGetDefaultInitConfig();
+    cfg.tmem_buffer = g_bsd_tmem;
+    cfg.tmem_buffer_size = sizeof(g_bsd_tmem);
+    cfg.tcp_tx_buf_size = 0x8000;
+    cfg.tcp_rx_buf_size = 0x10000;
+    cfg.tcp_tx_buf_max_size = 0;
+    cfg.tcp_rx_buf_max_size = 0;
+    cfg.sb_efficiency = 1;
+    if (R_FAILED(bsdInitialize(&cfg, 1, BIT(0)))) {
+        lg("nro wake: bsdInitialize failed");
+        return;
+    }
+    if (R_FAILED(sslInitialize(1))) {
+        lg("nro wake: sslInitialize failed");
+        bsdExit();
+        return;
+    }
+    if (has_probe) run_nro_probe(probe_id);
+    if (has_claim) run_nro_claim(claim_tok);
+    sslExit();
+    bsdExit();
+}
+
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
     Result rc;
@@ -502,7 +903,7 @@ int main(int argc, char **argv) {
     int is_auto = file_exists(ATM "openpak-fetchd.auto");
     if (!one_shot && !is_auto) return 0;
 
-    lg("---- openpak-fetchd start v2 (tid 01FE000000000F00, libnx bsd cfg version 1) enable=%d auto=%d", one_shot, is_auto);
+    lg("---- openpak-fetchd start v3 (tid 01FE000000000F00, libnx bsd cfg version 1) enable=%d auto=%d", one_shot, is_auto);
     {
         int ok = 0;
         for (int i = 0; i < 30 && !ok; i++) {
@@ -571,8 +972,9 @@ int main(int argc, char **argv) {
         for (;;) {
             u64 until = ms_now() + wait * 1000ULL;
             while (ms_now() < until) {
-                sleep_s(60);
+                sleep_s(1);
                 if (file_exists(ATM "openpak-fetchd.stop")) { lg("stop file found: leaving"); goto end; }
+                check_nro_wakes();
             }
             NifmInternetConnectionType t = 0; NifmInternetConnectionStatus s = 0; u32 str = 0;
             if (R_SUCCEEDED(nifmGetInternetConnectionStatus(&t, &str, &s)) && s == NifmInternetConnectionStatus_Connected) break;

@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.0 — 2026-12-26
+
+- Protocol v3 (`openpak-fetchd/3`, `openpak/prds#778`): add on-demand Homebrew Menu (NRO) capability probe responder and streaming SHA-256-verified NRO installer/uninstaller (`source/nro.c`, `source/nro.h`).
+- Wakes on `/atmosphere/openpak-fetchd/nro.probe` and `/atmosphere/openpak-fetchd/nro.claim` written by `dns_mitm` (zero idle `bsd:u`/`ssl` sessions), streams raw files via a 16 KiB buffer to `sdmc:/switch/...` with strict path validation and atomic `.opktmp` renames, preserves user config files, and records per-title manifests under `/switch/.openpak-store/nro/`.
+
 ## v0.1.4 — 2026-12-17
 
 - hosts (`source/core.c`): emit `*.nintendo.net` directly and stop dropping the `nncs2-lp1.n.n.srv.nintendo.net` override now that OpenPak's `ams_mitm` fixes Atmosphère's `dns_mitm` UDP protocol handling (`SOCK_DGRAM` -> `IPPROTO_UDP`) and `%` environment-placeholder expansion. Routes all `*.nintendo.net` and both NAT-check servers directly to OpenPak's `nn-nncs` responders (`145.241.199.19` and `145.241.228.207`), preventing NAT Type F on consoles with 90DNS or router/Pi-hole Nintendo blocklists.

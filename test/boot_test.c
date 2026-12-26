@@ -118,6 +118,27 @@ int main(void) {
     read_text(HOSTS_FILES[1], text, sizeof(text));
     assert(!strcmp(text, foreign));
     assert(remove(GATE "auto") == 0);
+    // Exercise NRO wake path: probe + install + uninstall end-to-end.
+    nro_file_resp = "abc";
+    nro_manifest_resp =
+        "V 1\nA install\nT 01fe111122220000\nR 65536\n"
+        "S 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+        "B switch/demo/demo.nro\nN 1\nZ 3\nO 0\nC 1\nM 0\n"
+        "F 0 3 0 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad switch/demo/demo.nro\n";
+    put(NRO_PROBE_WAKE, "0123456789abcdef0123456789abcdef\n");
+    put(NRO_CLAIM_WAKE, "fedcba9876543210fedcba9876543210\n");
+    check_nro_wakes();
+    assert(nro_probe_posts == 1 && nro_status_posts == 1);
+    assert(strstr(last_post_body, "\"state\":\"completed\"") != NULL);
+    read_text("sdmc:/switch/demo/demo.nro", text, sizeof(text));
+    assert(strcmp(text, "abc") == 0);
+    assert(file_exists(NRO_MAN_DIR "/01fe111122220000.manifest"));
+    // Uninstall via claim wake removes the binary and manifest.
+    nro_manifest_resp = "V 1\nA uninstall\nT 01fe111122220000\nR 0\nS \nB \nN 0\nZ 0\nO 0\nC 0\nM 0\n";
+    put(NRO_CLAIM_WAKE, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
+    check_nro_wakes();
+    assert(!file_exists("sdmc:/switch/demo/demo.nro"));
+    assert(!file_exists(NRO_MAN_DIR "/01fe111122220000.manifest"));
     put(GATE "enable", "");
     assert(remove(SERVER_TXT) == 0);
     boot(2, 0); // one-shot without .write remains dry

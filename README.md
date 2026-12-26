@@ -16,6 +16,7 @@ OpenPak's Switch Boot Updater.
 - Refuses a ceiling older than the last accepted one.
 - Writes only the marked OpenPak block, never creates the hosts block, and asks dns_mitm to reload.
 - Also writes `/atmosphere/config/openpak/ip_redirects.txt` from the signed ceiling's switch `ip_redirects` that name a title (one `<tcp|udp> <title> <from> <to>` line each), for the `bsd:u` MITM in the boot package. The updater and boot package support up to 120 redirects in an 8 KiB rules file. It is written only when its text changes and removed when the ceiling lists none; a game reads it at its next start.
+- In v3+, handles on-demand Homebrew Menu (NRO) capability probes and install/uninstall claims handed off by `dns_mitm`, streaming SHA-256-verified files directly into `sdmc:/switch/...` with a 16 KiB buffer and no idle network sessions.
 
 ## Build
 

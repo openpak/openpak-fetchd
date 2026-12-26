@@ -11,3 +11,18 @@ exactly as `console/openpak-nro` would, rewrites the block, and tells dns_mitm t
 - It never creates the hosts block: a hosts file without the OpenPak begin marker is left alone
   (that console never chose OpenPak).
 - It writes only the marked OpenPak block; damaged markers or an oversize result leave all files alone.
+
+## Homebrew Menu (NRO) installer (v3+)
+
+- While idle between 6-hour hosts cycles, `openpak-fetchd` checks `/atmosphere/openpak-fetchd/nro.probe`
+  and `/atmosphere/openpak-fetchd/nro.claim` once per second (no idle `bsd:u` or `ssl` session).
+- `dns_mitm` (in `package3-openpak`) writes those 32-hex single-use tokens when the Switch eShop
+  probes for v3 capability or queues a Homebrew Menu install/uninstall.
+- `openpak-fetchd` connects over TLS (SNI `hac.lp1.savanna.srv.nintendo.net`, using `server.txt`
+  or `openpak.org`'s resolved IP under the system OpenPak CA), responds to probes with its
+  version (`fetchd_version: 3`, `protocol: 1`) and locally installed receipts under
+  `/switch/.openpak-store/nro/*.manifest`, and executes install/uninstall claims by fetching a
+  paginated plain-text manifest, validating every destination path client-side (blocking
+  `atmosphere/`, `bootloader/`, `sept/`, `emummc/`, `nintendo/`, `hbmenu.nro`, and traversal),
+  streaming each file into a `.opktmp` file with a 16 KiB static buffer and incremental SHA-256,
+  atomically renaming into place, and preserving user config files flagged `preserve=1`.

@@ -237,7 +237,7 @@ NRO_SRC ?= $(CURDIR)/../switch-patcher/source
 test:
 	@mkdir -p $(TESTDIR)/fetchd-test
 	@cc -Wall -Wextra -Wno-unused-function -O1 -g -fsanitize=address,undefined -fno-sanitize=shift \
-		-o $(TESTDIR)/fetchd-test/core_test test/core_test.c source/core.c source/ed25519.c
+		-o $(TESTDIR)/fetchd-test/core_test test/core_test.c source/core.c source/ed25519.c source/nro.c
 	@if [ -n "$(FETCHD_LIVE)" ]; then \
 		curl -sS -m 20 -o $(TESTDIR)/fetchd-test/ceiling.json https://openpak.org/api/v1/network/ceiling && \
 		curl -sS -m 20 -o $(TESTDIR)/fetchd-test/profile.json 'https://openpak.org/api/v1/network/profile?platform=switch' && \

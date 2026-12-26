@@ -2,6 +2,7 @@
 //   core_test <ceiling.json> <profile.json>   also verify a live envelope under the REAL pinned key
 //                                             and build its block
 #include "../source/core.h"
+#include "../source/nro.h"
 #include "fixtures.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -515,6 +516,107 @@ static void test_live(const char *cpath, const char *ppath, const char *blockpat
     }
 }
 
+static void test_nro(void) {
+    // SHA-256 of "abc" = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+    fd_sha256_ctx ctx;
+    uint8_t digest[32];
+    char hex[65];
+    fd_sha256_init(&ctx);
+    fd_sha256_update(&ctx, (const uint8_t *)"abc", 3);
+    fd_sha256_final(&ctx, digest);
+    fd_sha256_hex(digest, hex);
+    CHECK(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
+
+    // Path safety
+    CHECK(fd_nro_path_safe("switch/JKSV/JKSV.nro"));
+    CHECK(fd_nro_path_safe("retroarch/cores/snes.nro"));
+    CHECK(!fd_nro_path_safe(""));
+    CHECK(!fd_nro_path_safe("/switch/a.nro"));
+    CHECK(!fd_nro_path_safe("../switch/a.nro"));
+    CHECK(!fd_nro_path_safe("switch/../atmosphere/x"));
+    CHECK(!fd_nro_path_safe("atmosphere/contents/0100/exefs.nsp"));
+    CHECK(!fd_nro_path_safe("Bootloader/hekate_ipl.ini"));
+    CHECK(!fd_nro_path_safe("hbmenu.nro"));
+    CHECK(!fd_nro_path_safe("switch/.openpak-store/nro/01fe.manifest"));
+
+    // IPv4 parser
+    uint8_t ip[4];
+    CHECK(fd_nro_parse_ipv4("145.241.199.19", ip) && ip[0] == 145 && ip[3] == 19);
+    CHECK(!fd_nro_parse_ipv4("01.2.3.4", ip));
+    CHECK(!fd_nro_parse_ipv4("256.1.1.1", ip));
+    CHECK(!fd_nro_parse_ipv4("openpak.org", ip));
+
+    // Manifest parser
+    const char *man =
+        "V 1\n"
+        "A install\n"
+        "T 01fe111122220000\n"
+        "R 65536\n"
+        "S 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+        "B switch/demo/demo.nro\n"
+        "N 2\n"
+        "Z 10\n"
+        "O 0\n"
+        "C 2\n"
+        "M 0\n"
+        "F 0 3 0 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad switch/demo/demo.nro\n"
+        "F 1 7 1 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad switch/demo/cfg.ini\n";
+    fd_nro_page pg;
+    char err[128];
+    CHECK(fd_nro_parse_manifest(man, strlen(man), &pg, err, sizeof(err)));
+    CHECK(pg.count == 2 && pg.total_files == 2 && pg.total_bytes == 10);
+    CHECK(pg.files[0].preserve == false && strcmp(pg.files[0].path, "switch/demo/demo.nro") == 0);
+    CHECK(pg.files[1].preserve == true && strcmp(pg.files[1].path, "switch/demo/cfg.ini") == 0);
+
+    // Reject manifest with forbidden path
+    const char *bad_man =
+        "V 1\nA install\nT 01fe111122220000\nR 65536\n"
+        "S 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+        "B switch/demo/demo.nro\nN 1\nZ 3\nO 0\nC 1\nM 0\n"
+        "F 0 3 0 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad atmosphere/evil\n";
+    CHECK(!fd_nro_parse_manifest(bad_man, strlen(bad_man), &pg, err, sizeof(err)));
+
+    // Local probe scan + uninstall preserving user config
+    char root[] = "nro_test_XXXXXX";
+    CHECK(mkdtemp(root) != NULL);
+    char store[256], ndir[320], mpath[384], f1[384], f2[384];
+    snprintf(store, sizeof(store), "%s/switch/.openpak-store", root);
+    snprintf(ndir, sizeof(ndir), "%s/nro", store);
+    CHECK(fd_nro_mkdirs_for(root, "switch/demo/demo.nro"));
+    CHECK(fd_nro_mkdirs_for(root, "switch/.openpak-store/nro/x"));
+    snprintf(f1, sizeof(f1), "%s/switch/demo/demo.nro", root);
+    snprintf(f2, sizeof(f2), "%s/switch/demo/cfg.ini", root);
+    snprintf(mpath, sizeof(mpath), "%s/01fe111122220000.manifest", ndir);
+    FILE *fp = fopen(f1, "wb"); CHECK(fp != NULL); if (fp) { fputs("nro", fp); fclose(fp); }
+    fp = fopen(f2, "wb"); CHECK(fp != NULL); if (fp) { fputs("usercfg", fp); fclose(fp); }
+    fp = fopen(mpath, "wb"); CHECK(fp != NULL);
+    if (fp) {
+        fputs("V 1\nT 01fe111122220000\nR 65536\n"
+              "S 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+              "B switch/demo/demo.nro\n"
+              "P 0 switch/demo/demo.nro\nP 1 switch/demo/cfg.ini\n", fp);
+        fclose(fp);
+    }
+    char json[1024];
+    size_t jn = fd_nro_build_probe_json(ndir, json, sizeof(json));
+    CHECK(jn > 0 && strstr(json, "\"fetchd_version\":3") != NULL && strstr(json, "\"01fe111122220000\":{\"version\":65536") != NULL);
+
+    int removed = 0;
+    CHECK(fd_nro_uninstall_local(root, store, "01fe111122220000", &removed, err, sizeof(err)));
+    CHECK(removed == 1);
+    struct stat st;
+    CHECK(stat(f1, &st) != 0);          // binary removed
+    CHECK(stat(f2, &st) == 0);          // preserved config kept
+    CHECK(stat(mpath, &st) != 0);       // manifest removed
+    // cleanup temp dir
+    remove(f2);
+    char d1[320];
+    snprintf(d1, sizeof(d1), "%s/switch/demo", root); rmdir(d1);
+    rmdir(ndir); rmdir(store);
+    snprintf(d1, sizeof(d1), "%s/switch", root); rmdir(d1);
+    rmdir(root);
+}
+
 int main(int argc, char **argv) {
     real_keys = fd_keys;
     real_count = fd_key_count;
@@ -529,6 +631,7 @@ int main(int argc, char **argv) {
     test_conflicts();
     test_http();
     test_json_escapes();
+    test_nro();
     printf("core_test: %d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;
 }

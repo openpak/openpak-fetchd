@@ -23,6 +23,9 @@ static bool online;
 static unsigned starts, reloads, requests;
 static u64 ticks;
 static const char *envelope, *profile, *response;
+static const char *nro_manifest_resp, *nro_file_resp;
+static char last_post_body[1024];
+static unsigned nro_probe_posts, nro_status_posts;
 static BsdInitConfig config;
 void *fake_heap_start, *fake_heap_end;
 
@@ -80,11 +83,22 @@ enum { AppletType_None, Module_Libnx, Module_Kernel, NifmServiceType_User,
 #define serviceClose(srv) ((void)0)
 
 static Result sslConnectionWrite(SslConnection *conn, const char *req, u32 size, u32 *written) {
+    if (size > 0 && req[0] == '{') {
+        size_t cp = size < sizeof(last_post_body) - 1 ? size : sizeof(last_post_body) - 1;
+        memcpy(last_post_body, req, cp);
+        last_post_body[cp] = '\0';
+        *written = size;
+        return 0;
+    }
     requests++;
     if (strstr(req, "GET /api/v1/network/ceiling ")) response = envelope;
+    else if (strstr(req, "GET /api/v1/network/profile?platform=switch ")) response = profile;
+    else if (strstr(req, "POST /ashigaru/api/v1/nro-fetchd/probe/")) { nro_probe_posts++; response = "{\"ok\":true}"; }
+    else if (strstr(req, "GET /ashigaru/api/v1/nro-fetchd/claim/") && strstr(req, "/manifest")) response = nro_manifest_resp;
+    else if (strstr(req, "GET /ashigaru/api/v1/nro-fetchd/claim/") && strstr(req, "/file/")) response = nro_file_resp;
+    else if (strstr(req, "POST /ashigaru/api/v1/nro-fetchd/claim/") && strstr(req, "/status")) { nro_status_posts++; response = "{\"ok\":true}"; }
     else {
-        assert(strstr(req, "GET /api/v1/network/profile?platform=switch "));
-        response = profile;
+        assert(!"unexpected request");
     }
     *written = size;
     return response ? 0 : 1;
