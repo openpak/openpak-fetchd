@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.2.1 — 2026-12-26
+
+- hosts (`source/core.c`): fix glob backtracking in `fd_glob` and `fd_glob_ci` (reset `pattern = w; string = ++s` on mismatch instead of `clibs/wildcardcmp`'s broken subsequence matching), with unit tests in `test/core_test.c` (`openpak/prds#781`).
+
 ## v0.2.0 — 2026-12-26
 
 - Protocol v3 (`openpak-fetchd/3`, `openpak/prds#778`): add on-demand Homebrew Menu (NRO) capability probe responder and streaming SHA-256-verified NRO installer/uninstaller (`source/nro.c`, `source/nro.h`).

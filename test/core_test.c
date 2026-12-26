@@ -617,6 +617,29 @@ static void test_nro(void) {
     rmdir(root);
 }
 
+static void test_glob(void) {
+    CHECK(fd_glob("*.ea.com", "accounts.ea.com"));
+    CHECK(fd_glob("*.ea.com", "spring18.gosredirector.ea.com"));
+    CHECK(fd_glob("*.ea.com", "a.ea.com.ea.com"));
+    CHECK(!fd_glob("*.ea.com", "ea.com"));
+    CHECK(!fd_glob("*.ea.com", "accounts.ea.com.evil.org"));
+    // Regressions for the clibs/wildcardcmp subsequence-matching bug:
+    CHECK(!fd_glob("*.ea.com", "themezer.369b61bc4ba6857084011528601a3a1d.r2.cloudflarestorage.com"));
+    CHECK(!fd_glob("*.ea.com", "www.steamgriddb.com"));
+    CHECK(!fd_glob("*.ea.com", "cdn2.steamgriddb.com"));
+    CHECK(!fd_glob("*.ea.com", "storage.googleapis.com"));
+    CHECK(!fd_glob("*.ea.com", "s3.us-east-1.amazonaws.com"));
+    CHECK(!fd_glob("*.ea.com", "store.steampowered.com"));
+    CHECK(fd_glob("*ooba*", "foobar"));
+    CHECK(fd_glob("*.nintendo.net", "nncs1-lp1.n.n.srv.nintendo.net"));
+    CHECK(!fd_glob("*.s.n.srv.nintendo.net", "nncs1-lp1.n.n.srv.nintendo.net"));
+    CHECK(fd_glob("", ""));
+    CHECK(fd_glob("*", ""));
+    CHECK(fd_glob("***", "anything"));
+    CHECK(!fd_glob(NULL, "a"));
+    CHECK(!fd_glob("a", NULL));
+}
+
 int main(int argc, char **argv) {
     real_keys = fd_keys;
     real_count = fd_key_count;
@@ -629,6 +652,7 @@ int main(int argc, char **argv) {
     test_oversize();
     test_update_hosts();
     test_conflicts();
+    test_glob();
     test_http();
     test_json_escapes();
     test_nro();

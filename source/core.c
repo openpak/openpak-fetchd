@@ -450,22 +450,28 @@ bool fd_ceiling_check(char *env, size_t len, long long high, fd_ceiling *out, ch
 
 // ---- host lines: effective_rules + block text (hosts.c) -----------------------------
 
-// dns_mitm's own matcher (wildcardcmp), copied from hosts.c openpak_glob.
+// Glob matcher for dns_mitm host rules: '*' matches any run of characters, everything else
+// is literal. Backtracks pattern to w on mismatch (unlike clibs/wildcardcmp, which turned
+// '*.ea.com' into a subsequence match hitting *.r2.cloudflarestorage.com and *.steamgriddb.com).
 bool fd_glob(const char *pattern, const char *string) {
+    if (!pattern || !string) return false;
     const char *w = NULL, *s = NULL;
-    for (;;) {
-        if (!*string) {
-            if (!*pattern || *pattern == '*') return true;
-            if (!s || !*s) return false;
-            string = s++; pattern = w; continue;
-        }
-        if (*pattern != *string) {
-            if (*pattern == '*') { w = ++pattern; s = string; if (*pattern) continue; return true; }
-            if (w) { string++; continue; }
+    while (*string) {
+        if (*pattern == '*') {
+            w = ++pattern;
+            s = string;
+        } else if (*pattern == *string) {
+            pattern++;
+            string++;
+        } else if (w) {
+            pattern = w;
+            string = ++s;
+        } else {
             return false;
         }
-        pattern++; string++;
     }
+    while (*pattern == '*') pattern++;
+    return *pattern == '\0';
 }
 
 static const char *const NAT_CHECK_NAMES[] = {
@@ -628,22 +634,26 @@ static char ascii_lower(char c) {
     return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
 }
 
-// Case-insensitive glob matching (Atmosphere's dns_mitm matches hostnames case-insensitively).
+// Case-insensitive glob matching for host conflict neutralization.
 static bool fd_glob_ci(const char *pattern, const char *string) {
+    if (!pattern || !string) return false;
     const char *w = NULL, *s = NULL;
-    for (;;) {
-        if (!*string) {
-            if (!*pattern || *pattern == '*') return true;
-            if (!s || !*s) return false;
-            string = s++; pattern = w; continue;
-        }
-        if (ascii_lower(*pattern) != ascii_lower(*string)) {
-            if (*pattern == '*') { w = ++pattern; s = string; if (*pattern) continue; return true; }
-            if (w) { string++; continue; }
+    while (*string) {
+        if (*pattern == '*') {
+            w = ++pattern;
+            s = string;
+        } else if (ascii_lower(*pattern) == ascii_lower(*string)) {
+            pattern++;
+            string++;
+        } else if (w) {
+            pattern = w;
+            string = ++s;
+        } else {
             return false;
         }
-        pattern++; string++;
     }
+    while (*pattern == '*') pattern++;
+    return *pattern == '\0';
 }
 
 static bool catches_nat_check_ci(const char *pattern) {
