@@ -8,10 +8,17 @@
 
 typedef uint8_t u8;
 typedef uint16_t u16;
-typedef uint32_t u32, Result;
+typedef uint32_t u32, Result, Handle;
 typedef uint64_t u64;
 typedef int NifmInternetConnectionType, NifmInternetConnectionStatus, NifmRequest;
 typedef int SslContext, SslConnection, Service;
+typedef struct { Handle revent, wevent; bool autoclear; } Event;
+#define INVALID_HANDLE ((Handle)0)
+enum { SfOutHandleAttr_HipcCopy = 1 };
+typedef struct {
+    int out_handle_attrs[1];
+    Handle *out_handles;
+} _HostDispatchOpts;
 typedef struct { int major, minor, micro; } SetSysFirmwareVersion;
 typedef struct {
     void *tmem_buffer;
@@ -20,6 +27,8 @@ typedef struct {
 } BsdInitConfig;
 
 static bool online;
+static bool wake_event_supported = true;
+static unsigned wake_event_waits;
 static unsigned starts, reloads, requests;
 static u64 ticks;
 static const char *envelope, *profile, *response;
@@ -79,8 +88,29 @@ enum { AppletType_None, Module_Libnx, Module_Kernel, NifmServiceType_User,
 #define sslConnectionClose(conn) ((void)0)
 #define sslContextClose(ctx) ((void)0)
 #define smGetService(srv,name) 0
-#define serviceDispatch(srv,cmd) (assert((cmd) == 65000), reloads++, 0)
+static inline Result _host_serviceDispatch(Service *srv, u32 cmd, _HostDispatchOpts opts) {
+    (void)srv;
+    if (cmd == 65000) { reloads++; return 0; }
+    if (cmd == 65001) {
+        if (!wake_event_supported) return 1;
+        if (opts.out_handles) *opts.out_handles = 0x1234;
+        return 0;
+    }
+    assert(!"unexpected sfdnsres command");
+    return 1;
+}
+#define serviceDispatch(srv, cmd, ...) _host_serviceDispatch((srv), (cmd), (_HostDispatchOpts){ __VA_ARGS__ })
 #define serviceClose(srv) ((void)0)
+static inline void eventLoadRemote(Event *t, Handle h, bool autoclear) {
+    t->revent = h; t->wevent = INVALID_HANDLE; t->autoclear = autoclear;
+}
+static inline void eventClose(Event *t) { t->revent = INVALID_HANDLE; }
+static inline Result eventWait(Event *t, u64 timeout_ns) {
+    (void)t;
+    wake_event_waits++;
+    ticks += timeout_ns;
+    return 1; /* timeout */
+}
 
 static Result sslConnectionWrite(SslConnection *conn, const char *req, u32 size, u32 *written) {
     if (size > 0 && req[0] == '{') {

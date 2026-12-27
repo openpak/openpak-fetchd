@@ -4,7 +4,7 @@
 	"title_id_range_min":	"0x01FE000000000F00",
 	"title_id_range_max":	"0x01FE000000000F00",
 	"main_thread_stack_size":	"0x00010000",
-	"main_thread_priority":	44,
+	"main_thread_priority":	58,
 	"default_cpu_id":	3,
 	"process_category":	0,
 	"is_retail":	true,

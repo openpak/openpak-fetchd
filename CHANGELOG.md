@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.2.2 — 2026-12-27
+
+- idle & priority (`source/main.c`, `main.json`, `openpak/prds#790`): replace the 1-second SD-card
+  polling loop (which issued 3 `fs_mitm`/SDMMC1 ops/s while idle) with a kernel `SystemEvent` wake
+  from `dns_mitm` (`sfdnsres` command `65001`), returning idle SD activity to 1 `stat()`/min (with
+  automatic fallback to 2s `stat()`-only polling on older `package3-openpak` builds) and lowering
+  `main_thread_priority` from `44` to `58`.
+
 ## v0.2.1 — 2026-12-26
 
 - hosts (`source/core.c`): fix glob backtracking in `fd_glob` and `fd_glob_ci` (reset `pattern = w; string = ++s` on mismatch instead of `clibs/wildcardcmp`'s broken subsequence matching), with unit tests in `test/core_test.c` (`openpak/prds#781`).

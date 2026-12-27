@@ -133,6 +133,13 @@ int main(void) {
     read_text("sdmc:/switch/demo/demo.nro", text, sizeof(text));
     assert(strcmp(text, "abc") == 0);
     assert(file_exists(NRO_MAN_DIR "/01fe111122220000.manifest"));
+    // Verify kernel wake event path was exercised during auto boots, and test fallback mode.
+    assert(wake_event_waits > 0);
+    wake_event_supported = false;
+    put(GATE "auto", "");
+    boot(2, 0);
+    assert(remove(GATE "auto") == 0);
+    wake_event_supported = true;
     // Uninstall via claim wake removes the binary and manifest.
     nro_manifest_resp = "V 1\nA uninstall\nT 01fe111122220000\nR 0\nS \nB \nN 0\nZ 0\nO 0\nC 0\nM 0\n";
     put(NRO_CLAIM_WAKE, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");

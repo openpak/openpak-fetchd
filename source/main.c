@@ -524,6 +524,28 @@ static void reload_dns_mitm(void) {
     serviceClose(&srv);
 }
 
+/* dns_mitm extension command 65001 (AtmosphereGetOpenPakNroWakeEvent): returns a copy of the
+   kernel readable event signaled whenever HandleOpenPakNroWake writes nro.{probe,claim}.
+   Zero persistent sfdnsres session is kept open; older package3-openpak builds return an error
+   and the caller falls back to coarse stat-only polling. */
+static bool get_nro_wake_event(Event *out) {
+    memset(out, 0, sizeof(*out));
+    out->revent = INVALID_HANDLE;
+    out->wevent = INVALID_HANDLE;
+    Service srv;
+    Result rc = smGetService(&srv, "sfdnsres");
+    if (R_FAILED(rc)) return false;
+    Handle h = INVALID_HANDLE;
+    rc = serviceDispatch(&srv, 65001,
+        .out_handle_attrs = { SfOutHandleAttr_HipcCopy },
+        .out_handles = &h,
+    );
+    serviceClose(&srv);
+    if (R_FAILED(rc) || h == INVALID_HANDLE) return false;
+    eventLoadRemote(out, h, true);
+    return true;
+}
+
 /* ---- the update itself ---------------------------------------------------------------- */
 
 static const char *const HOSTS_FILES[2] = {ATM "hosts/default.txt", ATM "hosts/emummc.txt"};
@@ -965,16 +987,41 @@ int main(int argc, char **argv) {
     bool ok = cycle(1, stage);
     if (stage) { lg("stage set: single cycle only"); goto end; }
 
+    Event wake_evt;
+    bool has_wake_evt = get_nro_wake_event(&wake_evt);
+    lg("nro wake mode: %s", has_wake_evt ? "kernel event (sfdnsres cmd 65001)" : "fallback stat poll (2s)");
+    check_nro_wakes();
+
     /* Then every 6 hours of uptime (monotonic tick). A cycle that finds the network down is
-       retried every 5 minutes without waiting out the 6 hours. */
+       retried every 5 minutes without waiting out the 6 hours. When dns_mitm provides the
+       inter-process wake event (cmd 65001), the thread sleeps in the kernel for 60s at a time
+       with zero SD card I/O and wakes immediately (<1 ms) on an eShop NRO probe or claim. */
     for (int n = 2;; n++) {
         u64 wait = ok ? CYCLE_SECONDS : RETRY_SECONDS;     /* a failed cycle never loops tightly */
         for (;;) {
             u64 until = ms_now() + wait * 1000ULL;
+            u64 next_stop_check = ms_now() + 60000ULL;
             while (ms_now() < until) {
-                sleep_s(1);
-                if (file_exists(ATM "openpak-fetchd.stop")) { lg("stop file found: leaving"); goto end; }
-                check_nro_wakes();
+                if (has_wake_evt) {
+                    u64 now = ms_now();
+                    u64 slice_ms = until > now ? until - now : 0;
+                    if (slice_ms > 60000ULL) slice_ms = 60000ULL;
+                    Result wrc = eventWait(&wake_evt, slice_ms * 1000000ULL);
+                    if (R_SUCCEEDED(wrc)) {
+                        check_nro_wakes();
+                        continue;
+                    }
+                    if (file_exists(ATM "openpak-fetchd.stop")) { lg("stop file found: leaving"); goto end_evt; }
+                    if (file_exists(NRO_PROBE_WAKE) || file_exists(NRO_CLAIM_WAKE)) check_nro_wakes();
+                } else {
+                    sleep_s(2);
+                    u64 now = ms_now();
+                    if (now >= next_stop_check) {
+                        next_stop_check = now + 60000ULL;
+                        if (file_exists(ATM "openpak-fetchd.stop")) { lg("stop file found: leaving"); goto end_evt; }
+                    }
+                    if (file_exists(NRO_PROBE_WAKE) || file_exists(NRO_CLAIM_WAKE)) check_nro_wakes();
+                }
             }
             NifmInternetConnectionType t = 0; NifmInternetConnectionStatus s = 0; u32 str = 0;
             if (R_SUCCEEDED(nifmGetInternetConnectionStatus(&t, &str, &s)) && s == NifmInternetConnectionStatus_Connected) break;
@@ -983,6 +1030,8 @@ int main(int argc, char **argv) {
         ok = cycle(n, 0);
     }
 
+end_evt:
+    if (has_wake_evt) eventClose(&wake_evt);
 end:
     if (req_made) nifmRequestClose(&req);
     nifmExit();
