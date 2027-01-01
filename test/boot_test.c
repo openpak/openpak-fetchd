@@ -179,6 +179,16 @@ int main(void) {
     settings.update_badges = false;
     assert(sync_online_counts_connected(&settings));
     assert(inventory_reads == reads && !(g_online_counts[1].flags & FD_TILE_UPDATE_READY));
+    assert(catalogue_requests == 0);
+    mock_friend_title_id = 0;
+    settings.supported_marks = true;
+    assert(sync_online_counts_connected(&settings));
+    assert(g_online_counts[1].flags & FD_TILE_BETA);
+    assert(g_online_counts[2].title_id == 0x010001300D14A000ULL);
+    assert(g_online_counts[2].flags == FD_TILE_ALPHA);
+    assert(sync_online_counts_connected(&settings));
+    assert(catalogue_requests == 1);
+    settings.supported_marks = false;
     home_resp = NULL;
     mock_friend_title_id = 0;
     // With .nobadges present, online count sync is skipped completely.

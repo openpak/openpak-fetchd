@@ -47,6 +47,7 @@ static bool wake_event_supported = true;
 static unsigned wake_event_waits;
 static unsigned starts, reloads, requests, online_pushes, toasts_sent;
 static u64 ticks;
+static unsigned catalogue_requests;
 static const char *envelope, *profile, *response, *status_resp, *home_resp;
 static const char *nro_manifest_resp, *nro_file_resp;
 static char last_post_body[1024];
@@ -212,6 +213,14 @@ static Result sslConnectionWrite(SslConnection *conn, const char *req, u32 size,
         size_t cp = size < sizeof(last_post_body) - 1 ? size : sizeof(last_post_body) - 1;
         memcpy(last_post_body, req, cp);
         last_post_body[cp] = '\0';
+        *written = size;
+        return 0;
+    }
+    if (strstr(req, "GET /api/v1/titles HTTP/1.0") == req) {
+        ++catalogue_requests;
+        assert(!strstr(req, "0100726014352000"));
+        response = "{\"titles\":[{\"console\":\"switch\",\"title_ids\":[\"0100726014352000\"],\"status\":\"beta\"},"
+                   "{\"console\":\"Switch\",\"title_ids\":[\"010001300D14A000\"],\"status\":\"alpha\"}]}";
         *written = size;
         return 0;
     }

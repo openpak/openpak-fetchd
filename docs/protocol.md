@@ -46,6 +46,11 @@ Stage mode exits before this step.
   Missing versions, failed lookups and titles outside the public feed receive
   no retail update flag. Ignore server-supplied `update` flags. The separate
   `ver` field carries a packed homebrew version for the HOME consumer.
+- Only with `supported_marks=1`, stream `GET /api/v1/titles` and match Switch
+  `title_ids` locally. Cache the last complete list in memory for six hours and
+  retry failed downloads after 15 minutes. Bottom left shows L for Live (bit 3),
+  B for Beta (bit 4) or A for Alpha (bit 5), even with zero players. Unknown
+  stages stay blank. The purple E at top right is independent of these marks.
 - With friends enabled, combine presence across local profiles via `acc:u1`
   and `friend:v` (20105, falling back to 20108), up to 64 friends per profile.
 - Send up to 256 records to `ams_mitm` via `sfdnsres` command 65002. The first

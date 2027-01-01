@@ -1098,6 +1098,71 @@ uint32_t fd_home_settings_feature_mask(const fd_home_settings *st) {
     return m;
 }
 
+static uint8_t title_status(const char *s) {
+    if (!s) return 0;
+    if (!strcmp(s, "live") || !strcmp(s, "working")) return FD_TILE_LIVE;
+    if (!strcmp(s, "beta")) return FD_TILE_BETA;
+    if (!strcmp(s, "alpha") || !strcmp(s, "partial")) return FD_TILE_ALPHA;
+    return 0;
+}
+
+static void catalogue_row(fd_catalogue *cat, char *row, size_t length) {
+    int obj = json_parse(row, length);
+    const char *console = jstr(obj, "console");
+    if (!console || strcasecmp(console, "switch")) return;
+    uint8_t status = title_status(jstr(obj, "status"));
+    if (!status) return;
+    int ids = jget(obj, "title_ids");
+    for (int i = jis(ids, J_ARR) ? g_nodes[ids].child : -1; i >= 0; i = g_nodes[i].next) {
+        uint64_t id;
+        if (!jis(i, J_STR) || !parse_hex_u64(g_nodes[i].str, &id) || !id) continue;
+        size_t j = 0;
+        while (j < cat->count && cat->ids[j] != id) ++j;
+        if (j == cat->count && j < FD_ONLINE_MAX) {
+            cat->ids[j] = id;
+            cat->flags[j] = status;
+            cat->count++;
+        }
+    }
+}
+
+/* Read the public {"titles":[...]} envelope one object at a time. The caller
+   supplies reusable scratch, so the complete multi-console list never lives in RAM. */
+bool fd_catalogue_feed(fd_catalogue *cat, char *row, size_t cap, const char *data, size_t len) {
+    static const char prefix[] = "{\"titles\":[";
+    for (size_t i = 0; i < len; ++i) {
+        char c = data[i];
+        if (!cat->depth) {
+            if (c == ' ' || c == '\n' || c == '\t' || c == '\r') continue;
+            if (cat->prefix < sizeof(prefix)-1) {
+                if (c != prefix[cat->prefix++]) return false;
+                continue;
+            }
+            if (cat->done) return false;
+            if (cat->closed) {
+                if (c != '}') return false;
+                cat->done = true;
+                continue;
+            }
+            if (c == ']') { cat->closed = true; continue; }
+            if (c == ',') continue;
+            if (c != '{') return false;
+        }
+        if (cat->used >= cap) return false;
+        row[cat->used++] = c;
+        if (cat->escape) cat->escape = false;
+        else if (cat->quoted && c == '\\') cat->escape = true;
+        else if (c == '"') cat->quoted = !cat->quoted;
+        else if (!cat->quoted && c == '{') cat->depth++;
+        else if (!cat->quoted && c == '}' && --cat->depth == 0) {
+            catalogue_row(cat, row, cat->used);
+            cat->used = 0;
+        }
+    }
+    return true;
+}
+
+
 bool fd_parse_switch_home(char *json, size_t len, uint32_t *patch_versions,
                           fd_online_count *out, size_t cap, size_t *out_count,
                           fd_home_event *evs, size_t ev_cap, size_t *ev_count) {
@@ -1123,6 +1188,7 @@ bool fd_parse_switch_home(char *json, size_t len, uint32_t *patch_versions,
         }
 
         uint8_t flags = 0;
+        flags |= title_status(jstr(e, "status"));
         int sn = jget(e, "supported");
         if (jis(sn, J_BOOL) && g_nodes[sn].num != 0) flags |= FD_TILE_SUPPORTED;
         int en = jget(e, "event");

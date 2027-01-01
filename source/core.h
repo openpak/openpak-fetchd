@@ -137,6 +137,9 @@ int fd_update_hosts(const char *const paths[], int npaths, const char *block, si
 #define FD_TILE_EVENT_LIVE      (1u << 0)
 #define FD_TILE_UPDATE_READY    (1u << 1)
 #define FD_TILE_SUPPORTED       (1u << 2)
+#define FD_TILE_LIVE            (1u << 3)
+#define FD_TILE_BETA            (1u << 4)
+#define FD_TILE_ALPHA           (1u << 5)
 #define FD_SENTINEL_CONFIG_ONLY (1u << 7)
 
 typedef struct {
@@ -163,6 +166,14 @@ typedef struct {
     char     title[64];
 } fd_home_event;
 
+typedef struct {
+    uint64_t ids[FD_ONLINE_MAX];
+    uint8_t flags[FD_ONLINE_MAX];
+    size_t count, used, prefix, depth;
+    bool quoted, escape, closed, done;
+} fd_catalogue;
+
+bool fd_catalogue_feed(fd_catalogue *cat, char *row, size_t cap, const char *data, size_t len);
 void fd_home_settings_defaults(fd_home_settings *out);
 void fd_parse_home_settings(const char *ini, fd_home_settings *out);
 uint32_t fd_home_settings_feature_mask(const fd_home_settings *st);

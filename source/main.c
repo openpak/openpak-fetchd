@@ -33,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <stdarg.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
@@ -63,6 +64,7 @@
 #define SHOP_HOST     "hac.lp1.savanna.srv.nintendo.net"
 #define PATH_CEILING  "/api/v1/network/ceiling"
 #define PATH_PROFILE  "/api/v1/network/profile?platform=switch"
+#define PATH_TITLES "/api/v1/titles"
 #define PATH_HOME     "/api/v1/switch/home"
 #define PATH_STATUS   "/api/v1/status"
 #define HOME_SETTINGS_PATH ATM "config/openpak/home_settings.ini"
@@ -269,6 +271,44 @@ static int connect_ip(const u8 ip[4], u16 port) {
     return fd;
 }
 
+/* Catalogue requests use HTTP/1.0 with identity encoding and connection close.
+   Reject transfer coding instead of interpreting chunk metadata as catalogue data. */
+static fd_catalogue g_catalogue, g_pending;
+static u64 g_catalogue_retry;
+
+static bool read_catalogue(SslConnection *conn) {
+    memset(&g_pending, 0, sizeof(g_pending));
+    size_t header = 0, total = 0;
+    bool body = false;
+    u64 start = ms_now();
+    while (total < 2 * 1024 * 1024 && ms_now() - start < 15000) {
+        u32 rd = 0, ev = 0;
+        if (R_FAILED(sslConnectionPoll(conn, SslPollEvent_Read, &ev, 5000)) ||
+            R_FAILED(sslConnectionRead(conn, (char *)g_nro_io, sizeof(g_nro_io), &rd)) || !rd) break;
+        total += rd;
+        size_t i = 0;
+        while (!body && i < rd) {
+            if (header >= 8192) return false;
+            g_resp[header++] = (char)g_nro_io[i++];
+            if (header < 4 || memcmp(g_resp + header - 4, "\r\n\r\n", 4)) continue;
+            g_resp[header] = 0;
+            if (strncmp(g_resp, "HTTP/1.", 7) || strncmp(g_resp + 8, " 200 ", 5)) return false;
+            for (char *line = g_resp; (line = strstr(line, "\r\n")) != NULL;) {
+                line += 2;
+                if (!strncasecmp(line, "Transfer-Encoding:", 18)) return false;
+            }
+            body = true;
+        }
+        if (body && !fd_catalogue_feed(&g_pending, g_resp, RESP_MAX, (char *)g_nro_io+i, rd-i)) return false;
+        if (g_pending.done && g_pending.count) {
+            g_catalogue = g_pending;
+            return true;
+        }
+    }
+    return false;
+}
+
+
 /* One https request (GET or POST) over a fresh ssl context. On success g_resp holds the
    response; status, body and length are returned. */
 static bool https_req(const char *host, const char *method, const char *path,
@@ -323,17 +363,18 @@ static bool https_req(const char *host, const char *method, const char *path,
     }
     {
         int n;
+        const bool catalogue = !strcmp(path, PATH_TITLES);
         if (req_body && req_len > 0) {
             n = snprintf(g_req, sizeof(g_req),
-                         "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: openpak-fetchd/3\r\n"
+                         "%s %s HTTP/1.%d\r\nHost: %s\r\nUser-Agent: openpak-fetchd/3\r\n"
                          "Content-Type: application/json\r\nContent-Length: %zu\r\n"
                          "Accept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
-                         method, path, host, req_len);
+                         method, path, catalogue ? 0 : 1, host, req_len);
         } else {
             n = snprintf(g_req, sizeof(g_req),
-                         "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: openpak-fetchd/3\r\n"
+                         "%s %s HTTP/1.%d\r\nHost: %s\r\nUser-Agent: openpak-fetchd/3\r\n"
                          "Accept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
-                         method, path, host);
+                         method, path, catalogue ? 0 : 1, host);
         }
         if (n <= 0 || (size_t)n >= sizeof(g_req)) { lg("tls: request header too long"); goto done; }
         u32 wr = 0;
@@ -349,6 +390,10 @@ static bool https_req(const char *host, const char *method, const char *path,
                 if (R_FAILED(rc) || bw == 0) goto done;
                 sent += bw;
             }
+        }
+        if (catalogue) {
+            ok = read_catalogue(&conn);
+            goto done;
         }
         while (total < RESP_MAX) {
             u32 rd = 0, ev = 0;
@@ -1227,6 +1272,23 @@ static bool sync_online_counts_connected(const fd_home_settings *cfg) {
         merge_local_friends(&g_online_counts[1], &count, FD_ONLINE_MAX - 1);
     }
 
+    if (cfg->supported_marks) {
+        if (ms_now() >= g_catalogue_retry) {
+            int code;
+            bool ok = https_req(HOST, "GET", PATH_TITLES, NULL, 0, &code, &body, &blen);
+            g_catalogue_retry = ms_now() + (ok ? 6ULL * 3600000 : 900000);
+        }
+        for (size_t i = 0; i < g_catalogue.count; ++i) {
+            size_t j = 1;
+            while (j <= count && g_online_counts[j].title_id != g_catalogue.ids[i]) ++j;
+            if (j > count) {
+                if (j >= FD_ONLINE_MAX) continue;
+                g_online_counts[j] = (fd_online_count){.title_id = g_catalogue.ids[i]};
+                ++count;
+            }
+            g_online_counts[j].flags |= g_catalogue.flags[i];
+        }
+    }
     push_online_counts(g_online_counts, count + 1);
     process_home_events_toasts(g_home_events, ev_count, cfg->toasts);
     return true;

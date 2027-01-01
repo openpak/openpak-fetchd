@@ -676,6 +676,33 @@ static void test_online_counts(void) {
     CHECK(strcmp(evs[0].id, "ev-1") == 0 && strcmp(evs[0].title, "Weekend Cup") == 0);
     free(s);
 
+    // Split every token, including escaped quotes and braces, across reads.
+    const char *catalogue = "{\"titles\":["
+        "{\"console\":\"switch\",\"name\":\"a \\\"} b\",\"status\":\"live\","
+        "\"title_ids\":[\"0100726014352000\",\"010001300D14A000\"]},"
+        "{\"console\":\"wii\",\"status\":\"beta\",\"title_ids\":[\"0100152000022000\"]}]}";
+    fd_catalogue cat = {0};
+    char row[256];
+    bool complete = true;
+    for (const char *c = catalogue; *c; ++c)
+        if (!fd_catalogue_feed(&cat, row, sizeof(row), c, 1)) { complete = false; break; }
+    CHECK(complete && cat.done && cat.count == 2);
+    CHECK(cat.ids[1] == 0x010001300D14A000ULL && cat.flags[1] == FD_TILE_LIVE);
+    memset(&cat, 0, sizeof(cat));
+    CHECK(!fd_catalogue_feed(&cat, row, 12, catalogue, strlen(catalogue)) && !cat.done);
+
+    // Catalogue status is independent of online activity and legacy support flags.
+    s = dupstr("{\"titles\":["
+        "{\"title_id\":\"0100152000022000\",\"status\":\"live\",\"players\":12,\"event\":true},"
+        "{\"title_id\":\"0100152000032000\",\"status\":\"beta\"},"
+        "{\"title_id\":\"0100152000042000\",\"status\":\"alpha\"},"
+        "{\"title_id\":\"0100152000052000\",\"status\":\"planned\",\"supported\":true}]}");
+    CHECK(fd_parse_switch_home(s, strlen(s), patches, out, 8, &n, evs, 4, &en));
+    CHECK(n == 4 && out[0].players == 12 && out[0].flags == (FD_TILE_LIVE | FD_TILE_EVENT_LIVE));
+    CHECK(out[1].flags == FD_TILE_BETA && out[2].flags == FD_TILE_ALPHA);
+    CHECK(out[3].flags == FD_TILE_SUPPORTED);
+    free(s);
+
     // Version packing
     CHECK(fd_pack_version("0.7.0") < fd_pack_version("0.7.1"));
     CHECK(fd_pack_version("v1.10.0") > fd_pack_version("1.9.9"));
