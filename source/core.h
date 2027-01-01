@@ -131,7 +131,7 @@ int fd_update_hosts(const char *const paths[], int npaths, const char *block, si
 #define FD_FEAT_FRIENDS_ACCENT (1u << 5)
 #define FD_FEAT_DEFAULT        (FD_FEAT_BADGE_PILL | \
                                 FD_FEAT_EVENT_TAG | FD_FEAT_UPDATE_BADGE | \
-                                FD_FEAT_FRIENDS_ACCENT)
+                                FD_FEAT_SUPPORTED_MARK | FD_FEAT_FRIENDS_ACCENT)
 
 /* Per-title flags in fd_online_count::flags (mirrors openpak::ns_badge::TileFlag*). */
 #define FD_TILE_EVENT_LIVE      (1u << 0)

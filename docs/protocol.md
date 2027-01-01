@@ -46,7 +46,7 @@ Stage mode exits before this step.
   Missing versions, failed lookups and titles outside the public feed receive
   no retail update flag. Ignore server-supplied `update` flags. The separate
   `ver` field carries a packed homebrew version for the HOME consumer.
-- Only with `supported_marks=1`, stream `GET /api/v1/titles` and match Switch
+- With `supported_marks=1` (the default), stream `GET /api/v1/titles` and match Switch
   `title_ids` locally. Cache the last complete list in memory for six hours and
   retry failed downloads after 15 minutes. Bottom left shows L for Live (bit 3),
   B for Beta (bit 4) or A for Alpha (bit 5), even with zero players. Unknown
@@ -64,7 +64,8 @@ Stage mode exits before this step.
 
 The service reads `/atmosphere/config/openpak/home_settings.ini` at each sync.
 Defaults are `badges=1`, `friends=1`, `event_tags=1`,
-`update_badges=1`, `supported_marks=0` and `toasts=1`. Set `update_badges=0`
+`update_badges=1`, `supported_marks=1` and `toasts=1`. Set `supported_marks=0` to hide the status
+letters and skip the catalogue download. Set `update_badges=0`
 to skip local version checks. Disabling all six sends a configuration-only
 record without fetching the feed. The file `/atmosphere/openpak-fetchd.nobadges`
 overrides these settings and skips both the HOME fetch and command 65002.

@@ -712,6 +712,11 @@ static void test_online_counts(void) {
     fd_home_settings hs;
     fd_home_settings_defaults(&hs);
     CHECK(fd_home_settings_feature_mask(&hs) == FD_FEAT_DEFAULT);
+    CHECK(hs.supported_marks && (FD_FEAT_DEFAULT & FD_FEAT_SUPPORTED_MARK));
+    fd_parse_home_settings("friends=0\n", &hs);
+    CHECK(hs.supported_marks);
+    fd_parse_home_settings("supported_marks=0\n", &hs);
+    CHECK(!hs.supported_marks && !(fd_home_settings_feature_mask(&hs) & FD_FEAT_SUPPORTED_MARK));
     fd_parse_home_settings(
         "# comment\nbadges=0\nfriends=false\ntitle_banner=1\nevent_tags=yes\n"
         "update_badges=off\nsupported_marks=1\ntoasts=0\nhome_theme=neon\n", &hs);

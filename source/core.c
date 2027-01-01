@@ -1028,7 +1028,7 @@ void fd_home_settings_defaults(fd_home_settings *out) {
     out->friends = true;
     out->event_tags = true;
     out->update_badges = true;
-    out->supported_marks = false;
+    out->supported_marks = true;
     out->toasts = true;
     out->home_theme = 0;
 }
