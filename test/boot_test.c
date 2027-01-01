@@ -36,6 +36,7 @@ int main(void) {
     fd_key_count = 1;
     envelope = ENV_V3;
     profile = PROFILE;
+    status_resp = "{\"players_online\":3,\"titles\":[{\"namespace\":\"switch\",\"players\":3,\"title_id\":\"0100152000022000\"}]}";
     online = true;
     assert(mkdir("sdmc:", 0700) == 0);
     assert(mkdir(ATM, 0700) == 0);
@@ -135,6 +136,59 @@ int main(void) {
     assert(file_exists(NRO_MAN_DIR "/01fe111122220000.manifest"));
     // Verify kernel wake event path was exercised during auto boots, and test fallback mode.
     assert(wake_event_waits > 0);
+    assert(online_pushes > 0 && last_online_bytes == 2 * sizeof(fd_online_count));
+    {
+        fd_online_count got[2];
+        memcpy(got, last_online_buf, sizeof(got));
+        assert(got[0].title_id == 0 && got[0].players == FD_FEAT_DEFAULT);
+        assert(got[1].title_id == 0x0100152000022000ULL && got[1].players == 3);
+    }
+    // Exercise rich /api/v1/switch/home + local friend merge + silent seed + new event toast.
+    home_resp = "{\"players_online\":5,\"titles\":[{\"title_id\":\"0100152000022000\",\"players\":5,\"supported\":true,\"event\":true}],\"events\":[{\"id\":\"ev-seed\",\"title_id\":\"0100152000022000\",\"title\":\"Seeded Cup\"}]}";
+    mock_friend_title_id = 0x0100152000022000ULL;
+    toasts_sent = 0;
+    g_events_seeded = false;
+    sync_online_counts();
+    assert(toasts_sent == 0); /* boot seed never spams a toast */
+    {
+        fd_online_count got[2];
+        memcpy(got, last_online_buf, sizeof(got));
+        assert(got[1].title_id == 0x0100152000022000ULL && got[1].players == 5 && got[1].friends == 1 && (got[1].flags & FD_TILE_EVENT_LIVE));
+    }
+    home_resp = "{\"players_online\":5,\"titles\":[{\"title_id\":\"0100152000022000\",\"players\":5,\"supported\":true,\"event\":true}],\"events\":[{\"id\":\"ev-seed\",\"title_id\":\"0100152000022000\",\"title\":\"Seeded Cup\"},{\"id\":\"ev-new\",\"title_id\":\"0100152000022000\",\"title\":\"Big Run Live\"}]}";
+    sync_online_counts();
+    assert(toasts_sent == 1 && strstr(last_toast_text, "Big Run Live") != NULL);
+    // GET supplies public versions only. The installed mock patch is 65536.
+    fd_home_settings settings;
+    fd_home_settings_defaults(&settings);
+    char feed[256];
+    home_resp = feed;
+    const char *versions[] = {"131072", "65536", "1", "0", "4294967296", "-1", "null"};
+    for (size_t i = 0; i < sizeof(versions) / sizeof(*versions); i++) {
+        snprintf(feed, sizeof(feed), "{\"titles\":[{\"title_id\":\"0100726014352000\","
+                 "\"supported\":true,\"update\":true,\"patch_ver\":%s}]}", versions[i]);
+        assert(sync_online_counts_connected(&settings));
+        assert(!!(g_online_counts[1].flags & FD_TILE_UPDATE_READY) == (i == 0));
+    }
+    home_resp = "{\"titles\":[{\"title_id\":\"0100726014352000\",\"patch_ver\":131072}]}";
+    metadata_error = true;
+    assert(sync_online_counts_connected(&settings));
+    assert(!(g_online_counts[1].flags & FD_TILE_UPDATE_READY));
+    metadata_error = false;
+    unsigned reads = inventory_reads;
+    settings.update_badges = false;
+    assert(sync_online_counts_connected(&settings));
+    assert(inventory_reads == reads && !(g_online_counts[1].flags & FD_TILE_UPDATE_READY));
+    home_resp = NULL;
+    mock_friend_title_id = 0;
+    // With .nobadges present, online count sync is skipped completely.
+    put(GATE "nobadges", "");
+    unsigned pushes_before = online_pushes;
+    put(GATE "auto", "");
+    boot(2, 0);
+    assert(online_pushes == pushes_before);
+    assert(remove(GATE "nobadges") == 0);
+    assert(remove(GATE "auto") == 0);
     wake_event_supported = false;
     put(GATE "auto", "");
     boot(2, 0);

@@ -18,6 +18,7 @@
  *   openpak-fetchd.dry      force dry mode even if .auto/.write exist
  *   Mode: writes happen only if (.auto or .write exists) and .dry does not. Otherwise dry.
  *   openpak-fetchd.stop     checked while idle between cycles: process exits
+ *   openpak-fetchd.nobadges disable live HOME online player count sync (tiles stay stock)
  *   openpak-fetchd.stage    decimal N: single cycle, stop before step N (1 dns, 2 bsd init,
  *                           3 fetch, 4 verify+build, 5 write/dry output, 6 dns_mitm reload)
  *   openpak-fetchd.delay    seconds to wait after the first "connected" (default 20)
@@ -62,10 +63,14 @@
 #define SHOP_HOST     "hac.lp1.savanna.srv.nintendo.net"
 #define PATH_CEILING  "/api/v1/network/ceiling"
 #define PATH_PROFILE  "/api/v1/network/profile?platform=switch"
-#define RESP_MAX      0x8000
+#define PATH_HOME     "/api/v1/switch/home"
+#define PATH_STATUS   "/api/v1/status"
+#define HOME_SETTINGS_PATH ATM "config/openpak/home_settings.ini"
+#define RESP_MAX      0xC000
 #define INNER_HEAP_SIZE 0x30000
 #define CYCLE_SECONDS (6ULL * 3600ULL)
 #define RETRY_SECONDS 300ULL
+#define STATUS_SYNC_MS (180ULL * 1000ULL)
 
 u32 __nx_applet_type = AppletType_None;
 u32 __nx_fs_num_sessions = 1;
@@ -109,6 +114,18 @@ static char g_block[0x6000];
 static u8   g_nro_io[FD_NRO_IO_BUF_SIZE];
 static fd_nro_page g_nro_page;
 static fd_ceiling g_ceil;
+/* Slot 0 holds the title_id==0 feature sentinel; slots 1..FD_ONLINE_MAX-1 hold Switch titles. */
+static fd_online_count g_online_counts[FD_ONLINE_MAX];
+static fd_home_event g_home_events[FD_HOME_EVENTS_MAX];
+static char g_seen_event_ids[FD_HOME_EVENTS_MAX][48];
+static size_t g_seen_event_count;
+static bool g_events_seeded;
+static u64 g_toast_seq = 0x4F504B0000000001ULL;
+static u8 g_friend_buf[64 * 0x220];
+static u64 g_friend_seen_nsa[64];
+static NsApplicationRecord g_ns_records[160];
+static NsApplicationContentMetaStatus g_ns_metas[16];
+static uint32_t g_patch_versions[FD_ONLINE_MAX - 1];
 static u8 g_addrs[8][4];
 static int g_naddr;
 
@@ -916,6 +933,352 @@ static void check_nro_wakes(void) {
     bsdExit();
 }
 
+static void load_home_settings(fd_home_settings *out) {
+    fd_home_settings_defaults(out);
+    if (file_exists(ATM "openpak-fetchd.nobadges")) {
+        out->badges = false;
+        out->friends = false;
+        out->event_tags = false;
+        out->update_badges = false;
+        out->supported_marks = false;
+        out->toasts = false;
+        return;
+    }
+    FILE *f = fopen(HOME_SETTINGS_PATH, "rb");
+    if (!f) return;
+    char buf[1024];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    fd_parse_home_settings(buf, out);
+}
+
+/* Queries local acc:u1 + friend:v (GetFriendListForViewerV1 cmd 20105, fallback V2 cmd 20108)
+ * to count how many OpenPak friends are actively playing each Switch title. Fail-soft. */
+static void merge_local_friends(fd_online_count *entries, size_t *count, size_t cap) {
+    Result arc = accountInitialize(AccountServiceType_System);
+    if (R_FAILED(arc)) {
+        lg("friends: accountInitialize(acc:u1) rc=0x%x", arc);
+        return;
+    }
+    AccountUid uids[ACC_USER_LIST_SIZE];
+    s32 num_users = 0;
+    Result urc = accountListAllUsers(uids, ACC_USER_LIST_SIZE, &num_users);
+    accountExit();
+    if (R_FAILED(urc) || num_users <= 0) {
+        lg("friends: accountListAllUsers rc=0x%x users=%d", urc, num_users);
+        return;
+    }
+
+    Result frc = friendsInitialize(FriendsServiceType_Viewer);
+    if (R_FAILED(frc)) {
+        lg("friends: friendsInitialize(friend:v) rc=0x%x", frc);
+        return;
+    }
+    Service *fsrv = friendsGetServiceSession_IFriendsService();
+    if (!fsrv) {
+        friendsExit();
+        return;
+    }
+
+    size_t seen_nsa = 0;
+    size_t playing_total = 0;
+    for (s32 u = 0; u < num_users && u < ACC_USER_LIST_SIZE; u++) {
+        if (!accountUidIsValid(&uids[u])) continue;
+        struct {
+            s32 offset;
+            u32 pad;
+            AccountUid user;
+            struct {
+                u32 presence_status;
+                u8  is_favorite_only;
+                u8  is_same_app_presence_only;
+                u8  is_same_app_played_only;
+                u8  is_arbitrary_app_played_only;
+                u64 presence_group_id;
+            } filter;
+        } in;
+        memset(&in, 0, sizeof(in));
+        in.offset = 0;
+        in.user = uids[u];
+        in.filter.presence_status = 3; /* OnlineOrOnlinePlay */
+
+        s32 out_count = 0;
+        u32 used_cmd = 20105;
+        size_t stride = 0x200;
+        Result rc = serviceDispatchInOut(fsrv, 20105, in, out_count,
+            .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out },
+            .buffers = { { g_friend_buf, 64 * 0x200 } },
+        );
+        if (R_FAILED(rc)) {
+            used_cmd = 20108;
+            stride = 0x220;
+            out_count = 0;
+            rc = serviceDispatchInOut(fsrv, 20108, in, out_count,
+                .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out },
+                .buffers = { { g_friend_buf, 64 * 0x220 } },
+            );
+        }
+        lg("friends: user[%d] cmd=%u rc=0x%x count=%d", u, used_cmd, rc, out_count);
+        if (R_FAILED(rc) || out_count <= 0) continue;
+        if (out_count > 64) out_count = 64;
+
+        for (s32 i = 0; i < out_count; i++) {
+            const u8 *f = g_friend_buf + (size_t)i * stride;
+            u64 nsa_id = 0, app_id = 0;
+            u8 state = 0;
+            /* FriendForViewerImpl / FriendForViewerImplV2:
+             *   +0x10: u64 network_user_id
+             *   +0xE0: ViewerPresenceImpl.application_id
+             *  +0x100: ViewerPresenceImpl.state (0=offline, 1=online, 2=playing) */
+            memcpy(&nsa_id, f + 0x10, sizeof(nsa_id));
+            memcpy(&app_id, f + 0xE0, sizeof(app_id));
+            state = f[0x100];
+            lg("friends: item[%d] app=%016llx state=%u", (int)i, (unsigned long long)app_id, (unsigned)state);
+            /* state: 0=offline, 1=online (with app_id when in a game), 2=online_play */
+            if ((state != 1 && state != 2) || app_id == 0) continue;
+
+            bool dup = false;
+            if (nsa_id != 0) {
+                for (size_t k = 0; k < seen_nsa; k++) {
+                    if (g_friend_seen_nsa[k] == nsa_id) { dup = true; break; }
+                }
+                if (!dup && seen_nsa < 64) g_friend_seen_nsa[seen_nsa++] = nsa_id;
+            }
+            if (dup) continue;
+            playing_total++;
+
+            bool found = false;
+            for (size_t j = 0; j < *count; j++) {
+                if (entries[j].title_id == app_id) {
+                    if (entries[j].friends < 255) entries[j].friends++;
+                    if (entries[j].players < entries[j].friends) entries[j].players = entries[j].friends;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found && *count < cap) {
+                entries[*count].title_id = app_id;
+                entries[*count].players = 1;
+                entries[*count].friends = 1;
+                entries[*count].flags = FD_TILE_SUPPORTED;
+                entries[*count].min_ver = 0;
+                (*count)++;
+            }
+        }
+    }
+    friendsExit();
+    lg("friends: merged %zu playing friend(s)", playing_total);
+}
+
+/* Compare only catalogue matches. Never serialize or transmit the console inventory. */
+static void mark_local_updates(fd_online_count *titles, size_t count, const uint32_t *latest) {
+    if (!count || R_FAILED(nsInitialize())) return;
+    s32 total = 0;
+    if (R_SUCCEEDED(nsListApplicationRecord(g_ns_records, 160, 0, &total))) {
+        for (s32 i = 0; i < total && i < 160; i++) {
+            u64 tid = g_ns_records[i].application_id;
+            size_t j = 0;
+            while (j < count && titles[j].title_id != tid) j++;
+            if (!tid || j == count || !latest[j]) continue;
+
+            s32 n = 0;
+            if (R_FAILED(nsListApplicationContentMetaStatus(tid, 0, g_ns_metas, 16, &n))) continue;
+            bool known = false;
+            u32 installed = 0;
+            for (s32 k = 0; k < n && k < 16; k++) {
+                u8 type = g_ns_metas[k].meta_type;
+                if (type != NcmContentMetaType_Application && type != NcmContentMetaType_Patch) continue;
+                known = true;
+                if (g_ns_metas[k].version > installed) installed = g_ns_metas[k].version;
+            }
+            if (known && installed < latest[j]) titles[j].flags |= FD_TILE_UPDATE_READY;
+        }
+    }
+    nsExit();
+}
+
+/* Sends one native Switch top-left notification toast via ovln:snd (tag 10001, 0x50B payload). */
+static void send_home_toast(const char *line1, const char *line2) {
+    Service ovln, sender;
+    memset(&ovln, 0, sizeof(ovln));
+    memset(&sender, 0, sizeof(sender));
+    if (R_FAILED(smGetService(&ovln, "ovln:snd"))) return;
+
+    struct {
+        char source[0x10];
+        u32  queue_length;
+        u32  reserved;
+    } open_in;
+    memset(&open_in, 0, sizeof(open_in));
+    memcpy(open_in.source, "overlay", 7);
+    open_in.queue_length = 4;
+
+    Result rc = serviceDispatchIn(&ovln, 0, open_in,
+        .out_num_objects = 1,
+        .out_objects = &sender,
+    );
+    if (R_SUCCEEDED(rc)) {
+        struct {
+            u8  enqueue_position;
+            u8  overflow_option;
+            u8  reserved[6];
+            u32 tag;
+            u32 data_size;
+            u8  data[0x78];
+        } send_in;
+        memset(&send_in, 0, sizeof(send_in));
+        send_in.enqueue_position = 1; /* Back */
+        send_in.overflow_option = 1;  /* RemoveFront */
+        send_in.tag = 10001;
+        send_in.data_size = 0x50;
+        if (line2 && line2[0]) {
+            snprintf((char *)send_in.data, 0x40, "%.28s\n%.28s", line1 ? line1 : "OpenPak", line2);
+        } else {
+            snprintf((char *)send_in.data, 0x40, "%.60s", line1 ? line1 : "OpenPak");
+        }
+        u64 seq = g_toast_seq++;
+        memcpy(send_in.data + 0x48, &seq, sizeof(seq));
+        rc = serviceDispatchIn(&sender, 0, send_in);
+        serviceClose(&sender);
+    }
+    serviceClose(&ovln);
+    lg("home toast: '%s' rc=0x%x", line1 ? line1 : "", rc);
+}
+
+static void process_home_events_toasts(const fd_home_event *evs, size_t ev_count, bool allow_toasts) {
+    if (!g_events_seeded) {
+        g_seen_event_count = 0;
+        for (size_t i = 0; i < ev_count && g_seen_event_count < FD_HOME_EVENTS_MAX; i++) {
+            snprintf(g_seen_event_ids[g_seen_event_count++], 48, "%.47s", evs[i].id);
+        }
+        g_events_seeded = true;
+        return;
+    }
+
+    for (size_t i = 0; i < ev_count; i++) {
+        bool seen = false;
+        for (size_t j = 0; j < g_seen_event_count; j++) {
+            if (strcmp(g_seen_event_ids[j], evs[i].id) == 0) { seen = true; break; }
+        }
+        if (!seen) {
+            if (allow_toasts) {
+                send_home_toast("OpenPak Live Event!", evs[i].title);
+            }
+            if (g_seen_event_count < FD_HOME_EVENTS_MAX) {
+                snprintf(g_seen_event_ids[g_seen_event_count++], 48, "%.47s", evs[i].id);
+            } else {
+                memmove(g_seen_event_ids[0], g_seen_event_ids[1], (FD_HOME_EVENTS_MAX - 1) * 48);
+                snprintf(g_seen_event_ids[FD_HOME_EVENTS_MAX - 1], 48, "%.47s", evs[i].id);
+            }
+        }
+    }
+}
+
+static void push_online_counts(const fd_online_count *counts, size_t count) {
+    Service srv;
+    Result rc = smGetService(&srv, "sfdnsres");
+    if (R_FAILED(rc)) {
+        lg("online counts: smGetService(sfdnsres) rc=0x%x", rc);
+        return;
+    }
+    const void *buf = count > 0 ? (const void *)counts : (const void *)&rc;
+    rc = serviceDispatch(&srv, 65002,
+        .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_In },
+        .buffers = { { buf, count * sizeof(*counts) } },
+    );
+    serviceClose(&srv);
+    lg("online counts: pushed %zu entries rc=0x%x", count, rc);
+}
+
+static bool sync_online_counts_connected(const fd_home_settings *cfg) {
+    char *body = NULL;
+    size_t blen = 0;
+    size_t count = 0;
+    size_t ev_count = 0;
+    bool parsed = false;
+
+    /* Slot 0 is the global config sentinel (title_id == 0). Titles start at index 1. */
+    g_online_counts[0].title_id = 0;
+    g_online_counts[0].players = fd_home_settings_feature_mask(cfg);
+    g_online_counts[0].friends = 0;
+    g_online_counts[0].flags = 0;
+    g_online_counts[0].min_ver = 0;
+
+    if (https_get(PATH_HOME, &body, &blen)) {
+        parsed = fd_parse_switch_home(body, blen, g_patch_versions,
+                                      &g_online_counts[1], FD_ONLINE_MAX - 1, &count,
+                                      g_home_events, FD_HOME_EVENTS_MAX, &ev_count);
+        if (parsed && cfg->update_badges)
+            mark_local_updates(&g_online_counts[1], count, g_patch_versions);
+    }
+    if (!parsed) {
+        if (!https_get(PATH_STATUS, &body, &blen)) {
+            lg("online counts: home/status fetch failed");
+            return false;
+        }
+        if (!fd_parse_online_counts(body, blen, &g_online_counts[1], FD_ONLINE_MAX - 1, &count)) {
+            lg("online counts: invalid status json (%zu bytes)", blen);
+            return false;
+        }
+    }
+
+    if (cfg->friends) {
+        merge_local_friends(&g_online_counts[1], &count, FD_ONLINE_MAX - 1);
+    }
+
+    push_online_counts(g_online_counts, count + 1);
+    process_home_events_toasts(g_home_events, ev_count, cfg->toasts);
+    return true;
+}
+
+static bool sync_online_counts(void) {
+    fd_home_settings cfg;
+    load_home_settings(&cfg);
+    uint32_t mask = fd_home_settings_feature_mask(&cfg);
+    if (mask == 0 && !cfg.toasts) {
+        /* Push an empty-features sentinel once if user disabled everything via .nobadges/settings. */
+        if (file_exists(ATM "openpak-fetchd.nobadges")) return true;
+        g_online_counts[0].title_id = 0;
+        g_online_counts[0].players = 0;
+        g_online_counts[0].friends = 0;
+        g_online_counts[0].flags = FD_SENTINEL_CONFIG_ONLY;
+        g_online_counts[0].min_ver = 0;
+        push_online_counts(g_online_counts, 1);
+        return true;
+    }
+    NifmInternetConnectionType t = 0; NifmInternetConnectionStatus s = 0; u32 str = 0;
+    if (R_FAILED(nifmGetInternetConnectionStatus(&t, &str, &s)) || s != NifmInternetConnectionStatus_Connected) {
+        return false;
+    }
+    if (!resolve()) {
+        lg("online counts: dns resolve failed");
+        return false;
+    }
+
+    BsdInitConfig bcfg = *bsdGetDefaultInitConfig();
+    bcfg.tmem_buffer = g_bsd_tmem;
+    bcfg.tmem_buffer_size = sizeof(g_bsd_tmem);
+    bcfg.tcp_tx_buf_size = 0x8000;
+    bcfg.tcp_rx_buf_size = 0x10000;
+    bcfg.tcp_tx_buf_max_size = 0;
+    bcfg.tcp_rx_buf_max_size = 0;
+    bcfg.sb_efficiency = 1;
+    if (R_FAILED(bsdInitialize(&bcfg, 1, BIT(0)))) {
+        lg("online counts: bsdInitialize failed");
+        return false;
+    }
+    if (R_FAILED(sslInitialize(1))) {
+        lg("online counts: sslInitialize failed");
+        bsdExit();
+        return false;
+    }
+    bool synced = sync_online_counts_connected(&cfg);
+    sslExit();
+    bsdExit();
+    return synced;
+}
+
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
     Result rc;
@@ -986,6 +1349,7 @@ int main(int argc, char **argv) {
 
     bool ok = cycle(1, stage);
     if (stage) { lg("stage set: single cycle only"); goto end; }
+    bool home_ok = sync_online_counts();
 
     Event wake_evt;
     bool has_wake_evt = get_nro_wake_event(&wake_evt);
@@ -996,6 +1360,7 @@ int main(int argc, char **argv) {
        retried every 5 minutes without waiting out the 6 hours. When dns_mitm provides the
        inter-process wake event (cmd 65001), the thread sleeps in the kernel for 60s at a time
        with zero SD card I/O and wakes immediately (<1 ms) on an eShop NRO probe or claim. */
+    u64 next_status_sync = ms_now() + (home_ok ? STATUS_SYNC_MS : 15000ULL);
     for (int n = 2;; n++) {
         u64 wait = ok ? CYCLE_SECONDS : RETRY_SECONDS;     /* a failed cycle never loops tightly */
         for (;;) {
@@ -1006,6 +1371,9 @@ int main(int argc, char **argv) {
                     u64 now = ms_now();
                     u64 slice_ms = until > now ? until - now : 0;
                     if (slice_ms > 60000ULL) slice_ms = 60000ULL;
+                    if (next_status_sync > now && (next_status_sync - now) < slice_ms) {
+                        slice_ms = next_status_sync - now;
+                    }
                     Result wrc = eventWait(&wake_evt, slice_ms * 1000000ULL);
                     if (R_SUCCEEDED(wrc)) {
                         check_nro_wakes();
@@ -1013,6 +1381,10 @@ int main(int argc, char **argv) {
                     }
                     if (file_exists(ATM "openpak-fetchd.stop")) { lg("stop file found: leaving"); goto end_evt; }
                     if (file_exists(NRO_PROBE_WAKE) || file_exists(NRO_CLAIM_WAKE)) check_nro_wakes();
+                    if (ms_now() >= next_status_sync) {
+                        home_ok = sync_online_counts();
+                        next_status_sync = ms_now() + (home_ok ? STATUS_SYNC_MS : 15000ULL);
+                    }
                 } else {
                     sleep_s(2);
                     u64 now = ms_now();
@@ -1021,6 +1393,10 @@ int main(int argc, char **argv) {
                         if (file_exists(ATM "openpak-fetchd.stop")) { lg("stop file found: leaving"); goto end_evt; }
                     }
                     if (file_exists(NRO_PROBE_WAKE) || file_exists(NRO_CLAIM_WAKE)) check_nro_wakes();
+                    if (now >= next_status_sync) {
+                        home_ok = sync_online_counts();
+                        next_status_sync = now + (home_ok ? STATUS_SYNC_MS : 15000ULL);
+                    }
                 }
             }
             NifmInternetConnectionType t = 0; NifmInternetConnectionStatus s = 0; u32 str = 0;
@@ -1028,6 +1404,8 @@ int main(int argc, char **argv) {
             wait = RETRY_SECONDS;
         }
         ok = cycle(n, 0);
+        home_ok = sync_online_counts();
+        next_status_sync = ms_now() + (home_ok ? STATUS_SYNC_MS : 15000ULL);
     }
 
 end_evt:

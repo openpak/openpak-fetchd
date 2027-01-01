@@ -34,7 +34,7 @@ static bool fail(char *err, int errlen, const char *fmt, ...) {
 // caller's buffer is consumed. Last duplicate key wins, like json-c.
 
 enum { J_NULL, J_BOOL, J_NUM, J_STR, J_ARR, J_OBJ };
-#define J_NODES 768
+#define J_NODES 3072
 #define J_DEPTH 12
 typedef struct {
     unsigned char type, isint;
@@ -980,4 +980,248 @@ int fd_update_hosts(const char *const paths[], int npaths, const char *block, si
         *changed = true;
     }
     return written;
+}
+
+static bool parse_hex_u64(const char *s, uint64_t *out) {
+    if (!s || strlen(s) != 16) return false;
+    uint64_t v = 0;
+    for (int i = 0; i < 16; i++) {
+        char c = s[i];
+        uint64_t d;
+        if (c >= '0' && c <= '9') d = (uint64_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (uint64_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (uint64_t)(c - 'A' + 10);
+        else return false;
+        v = (v << 4) | d;
+    }
+    *out = v;
+    return v != 0;
+}
+
+uint16_t fd_pack_version(const char *s) {
+    if (!s) return 0;
+    while (*s == ' ' || *s == '\t' || *s == 'v' || *s == 'V') s++;
+    if (*s < '0' || *s > '9') return 0;
+    uint32_t parts[3] = {0, 0, 0};
+    int p = 0;
+    while (*s && p < 3) {
+        if (*s < '0' || *s > '9') break;
+        uint32_t val = 0;
+        while (*s >= '0' && *s <= '9') {
+            val = val * 10u + (uint32_t)(*s - '0');
+            if (val > 999u) val = 999u;
+            s++;
+        }
+        parts[p++] = val;
+        if (*s == '.') s++;
+        else break;
+    }
+    uint32_t maj = parts[0] > 63u ? 63u : parts[0];
+    uint32_t min = parts[1] > 63u ? 63u : parts[1];
+    uint32_t pat = parts[2] > 15u ? 15u : parts[2];
+    return (uint16_t)((maj << 10) | (min << 4) | pat);
+}
+
+void fd_home_settings_defaults(fd_home_settings *out) {
+    if (!out) return;
+    out->badges = true;
+    out->friends = true;
+    out->event_tags = true;
+    out->update_badges = true;
+    out->supported_marks = false;
+    out->toasts = true;
+    out->home_theme = 0;
+}
+
+static bool parse_bool_val(const char *v, bool cur) {
+    if (!v || !*v) return cur;
+    if (strcmp(v, "1") == 0 || strcasecmp(v, "true") == 0 || strcasecmp(v, "yes") == 0 || strcasecmp(v, "on") == 0)
+        return true;
+    if (strcmp(v, "0") == 0 || strcasecmp(v, "false") == 0 || strcasecmp(v, "no") == 0 || strcasecmp(v, "off") == 0)
+        return false;
+    return cur;
+}
+
+void fd_parse_home_settings(const char *ini, fd_home_settings *out) {
+    if (!out) return;
+    fd_home_settings_defaults(out);
+    if (!ini) return;
+
+    const char *p = ini;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        char line[128];
+        if (len >= sizeof(line)) len = sizeof(line) - 1;
+        memcpy(line, p, len);
+        line[len] = '\0';
+        p = eol ? eol + 1 : p + strlen(p);
+
+        while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == ' ' || line[len - 1] == '\t'))
+            line[--len] = '\0';
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        if (*s == '\0' || *s == '#' || *s == ';' || *s == '[') continue;
+
+        char *eq = strchr(s, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        char *k = s;
+        char *ke = eq;
+        while (ke > k && (ke[-1] == ' ' || ke[-1] == '\t')) *--ke = '\0';
+        char *v = eq + 1;
+        while (*v == ' ' || *v == '\t') v++;
+
+        if (strcasecmp(k, "badges") == 0) out->badges = parse_bool_val(v, out->badges);
+        else if (strcasecmp(k, "friends") == 0) out->friends = parse_bool_val(v, out->friends);
+        else if (strcasecmp(k, "event_tags") == 0) out->event_tags = parse_bool_val(v, out->event_tags);
+        else if (strcasecmp(k, "update_badges") == 0) out->update_badges = parse_bool_val(v, out->update_badges);
+        else if (strcasecmp(k, "supported_marks") == 0) out->supported_marks = parse_bool_val(v, out->supported_marks);
+        else if (strcasecmp(k, "toasts") == 0) out->toasts = parse_bool_val(v, out->toasts);
+        else if (strcasecmp(k, "home_theme") == 0) {
+            if (strcasecmp(v, "classic") == 0 || strcmp(v, "0") == 0) out->home_theme = 0;
+            else if (strcasecmp(v, "midnight") == 0 || strcmp(v, "1") == 0) out->home_theme = 1;
+            else if (strcasecmp(v, "neon") == 0 || strcmp(v, "2") == 0) out->home_theme = 2;
+            else if (strcasecmp(v, "stock") == 0 || strcmp(v, "3") == 0) out->home_theme = 3;
+        }
+    }
+}
+
+uint32_t fd_home_settings_feature_mask(const fd_home_settings *st) {
+    if (!st) return FD_FEAT_DEFAULT;
+    uint32_t m = 0;
+    if (st->badges)          m |= FD_FEAT_BADGE_PILL;
+    if (st->event_tags)      m |= FD_FEAT_EVENT_TAG;
+    if (st->update_badges)   m |= FD_FEAT_UPDATE_BADGE;
+    if (st->supported_marks) m |= FD_FEAT_SUPPORTED_MARK;
+    if (st->friends)         m |= FD_FEAT_FRIENDS_ACCENT;
+    return m;
+}
+
+bool fd_parse_switch_home(char *json, size_t len, uint32_t *patch_versions,
+                          fd_online_count *out, size_t cap, size_t *out_count,
+                          fd_home_event *evs, size_t ev_cap, size_t *ev_count) {
+    if (out_count) *out_count = 0;
+    if (ev_count) *ev_count = 0;
+    if (!patch_versions || !json || len == 0 || !out_count) return false;
+    int root = json_parse(json, len);
+    if (!jis(root, J_OBJ)) return false;
+    int titles = jget(root, "titles");
+    if (!jis(titles, J_ARR)) return false;
+
+    size_t count = 0;
+    for (int e = g_nodes[titles].child; e >= 0; e = g_nodes[e].next) {
+        if (!jis(e, J_OBJ)) continue;
+        const char *tid_str = jstr(e, "title_id");
+        uint64_t tid = 0;
+        if (!tid_str || !parse_hex_u64(tid_str, &tid)) continue;
+
+        uint32_t players = 0;
+        int pn = jget(e, "players");
+        if (jis(pn, J_NUM) && g_nodes[pn].isint && g_nodes[pn].num > 0) {
+            players = g_nodes[pn].num > 0xFFFFFFFFLL ? 0xFFFFFFFFU : (uint32_t)g_nodes[pn].num;
+        }
+
+        uint8_t flags = 0;
+        int sn = jget(e, "supported");
+        if (jis(sn, J_BOOL) && g_nodes[sn].num != 0) flags |= FD_TILE_SUPPORTED;
+        int en = jget(e, "event");
+        if (jis(en, J_BOOL) && g_nodes[en].num != 0) flags |= FD_TILE_EVENT_LIVE;
+        // Only a local comparison can set FD_TILE_UPDATE_READY.
+        int pv = jget(e, "patch_ver");
+        uint32_t patch = 0;
+        if (jis(pv, J_NUM) && g_nodes[pv].isint && g_nodes[pv].num > 0 && g_nodes[pv].num <= UINT32_MAX)
+            patch = (uint32_t)g_nodes[pv].num;
+
+        const char *ver_str = jstr(e, "ver");
+        uint16_t min_ver = ver_str ? fd_pack_version(ver_str) : 0;
+
+        if (players == 0 && flags == 0 && min_ver == 0 && patch == 0) continue;
+
+        bool merged = false;
+        for (size_t i = 0; i < count; i++) {
+            if (out[i].title_id == tid) {
+                uint64_t sum = (uint64_t)out[i].players + (uint64_t)players;
+                out[i].players = sum > 0xFFFFFFFFULL ? 0xFFFFFFFFU : (uint32_t)sum;
+                out[i].flags |= flags;
+                if (patch > patch_versions[i]) patch_versions[i] = patch;
+                if (min_ver > out[i].min_ver) out[i].min_ver = min_ver;
+                merged = true;
+                break;
+            }
+        }
+        if (!merged && count < cap && out) {
+            out[count].title_id = tid;
+            out[count].players = players;
+            out[count].friends = 0;
+            out[count].flags = flags;
+            out[count].min_ver = min_ver;
+            patch_versions[count] = patch;
+            count++;
+        }
+    }
+    *out_count = count;
+
+    if (evs && ev_cap > 0 && ev_count) {
+        size_t ec = 0;
+        int ev_arr = jget(root, "events");
+        if (jis(ev_arr, J_ARR)) {
+            for (int e = g_nodes[ev_arr].child; e >= 0 && ec < ev_cap; e = g_nodes[e].next) {
+                if (!jis(e, J_OBJ)) continue;
+                const char *id = jstr(e, "id");
+                const char *tid_str = jstr(e, "title_id");
+                const char *title = jstr(e, "title");
+                uint64_t tid = 0;
+                if (!id || !id[0] || !tid_str || !parse_hex_u64(tid_str, &tid)) continue;
+                snprintf(evs[ec].id, sizeof(evs[ec].id), "%s", id);
+                evs[ec].title_id = tid;
+                snprintf(evs[ec].title, sizeof(evs[ec].title), "%s", (title && title[0]) ? title : "OpenPak Live Event");
+                ec++;
+            }
+        }
+        *ev_count = ec;
+    }
+    return true;
+}
+
+bool fd_parse_online_counts(char *json, size_t len, fd_online_count *out, size_t cap, size_t *out_count) {
+    if (out_count) *out_count = 0;
+    if (!json || len == 0 || !out_count) return false;
+    int root = json_parse(json, len);
+    if (!jis(root, J_OBJ)) return false;
+    int titles = jget(root, "titles");
+    if (!jis(titles, J_ARR)) return false;
+
+    size_t count = 0;
+    for (int e = g_nodes[titles].child; e >= 0; e = g_nodes[e].next) {
+        if (!jis(e, J_OBJ)) continue;
+        const char *ns = jstr(e, "namespace");
+        const char *tid_str = jstr(e, "title_id");
+        int pn = jget(e, "players");
+        if (!ns || strcmp(ns, PLATFORM) != 0) continue;
+        if (!tid_str || !jis(pn, J_NUM) || !g_nodes[pn].isint || g_nodes[pn].num <= 0) continue;
+        uint64_t tid = 0;
+        if (!parse_hex_u64(tid_str, &tid)) continue;
+        uint32_t players = g_nodes[pn].num > 0xFFFFFFFFLL ? 0xFFFFFFFFU : (uint32_t)g_nodes[pn].num;
+
+        bool merged = false;
+        for (size_t i = 0; i < count; i++) {
+            if (out[i].title_id == tid) {
+                uint64_t sum = (uint64_t)out[i].players + (uint64_t)players;
+                out[i].players = sum > 0xFFFFFFFFULL ? 0xFFFFFFFFU : (uint32_t)sum;
+                merged = true;
+                break;
+            }
+        }
+        if (!merged && count < cap && out) {
+            out[count].title_id = tid;
+            out[count].players = players;
+            out[count].friends = 0;
+            out[count].flags = FD_TILE_SUPPORTED;
+            out[count].min_ver = 0;
+            count++;
+        }
+    }
+    *out_count = count;
+    return true;
 }

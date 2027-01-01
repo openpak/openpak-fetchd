@@ -119,3 +119,63 @@ typedef void (*fd_logfn)(const char *fmt, ...);
 // pats: managed hostnames (fd_policy_patterns()), or NULL to derive them from the block.
 int fd_update_hosts(const char *const paths[], int npaths, const char *block, size_t blen, const char *pats,
                     bool real, bool *changed, fd_logfn lg, void (*commit)(void));
+
+#define FD_ONLINE_MAX      256
+#define FD_HOME_EVENTS_MAX 16
+
+/* Global HOME live feature flags (carried in title_id == 0 sentinel entry). */
+#define FD_FEAT_BADGE_PILL     (1u << 0)
+#define FD_FEAT_EVENT_TAG      (1u << 2)
+#define FD_FEAT_UPDATE_BADGE   (1u << 3)
+#define FD_FEAT_SUPPORTED_MARK (1u << 4)
+#define FD_FEAT_FRIENDS_ACCENT (1u << 5)
+#define FD_FEAT_DEFAULT        (FD_FEAT_BADGE_PILL | \
+                                FD_FEAT_EVENT_TAG | FD_FEAT_UPDATE_BADGE | \
+                                FD_FEAT_FRIENDS_ACCENT)
+
+/* Per-title flags in fd_online_count::flags (mirrors openpak::ns_badge::TileFlag*). */
+#define FD_TILE_EVENT_LIVE      (1u << 0)
+#define FD_TILE_UPDATE_READY    (1u << 1)
+#define FD_TILE_SUPPORTED       (1u << 2)
+#define FD_SENTINEL_CONFIG_ONLY (1u << 7)
+
+typedef struct {
+    uint64_t title_id;
+    uint32_t players;
+    uint8_t  friends;
+    uint8_t  flags;
+    uint16_t min_ver;
+} fd_online_count;
+
+typedef struct {
+    bool badges;
+    bool friends;
+    bool event_tags;
+    bool update_badges;
+    bool supported_marks;
+    bool toasts;
+    int  home_theme; /* 0=classic, 1=midnight, 2=neon, 3=stock */
+} fd_home_settings;
+
+typedef struct {
+    char     id[48];
+    uint64_t title_id;
+    char     title[64];
+} fd_home_event;
+
+void fd_home_settings_defaults(fd_home_settings *out);
+void fd_parse_home_settings(const char *ini, fd_home_settings *out);
+uint32_t fd_home_settings_feature_mask(const fd_home_settings *st);
+uint16_t fd_pack_version(const char *s);
+
+// patch_versions holds cap public retail versions aligned with out, separate from the IPC layout.
+// Parses GET /api/v1/switch/home JSON (modified in place). Populates Switch title entries
+// (online players, supported flag, active event flag, packed latest version) and optional
+// active live events list. Returns false only if JSON is malformed or missing "titles".
+bool fd_parse_switch_home(char *json, size_t len, uint32_t *patch_versions,
+                          fd_online_count *out, size_t cap, size_t *out_count,
+                          fd_home_event *evs, size_t ev_cap, size_t *ev_count);
+
+// Fallback parser for GET /api/v1/status JSON (modified in place) when /api/v1/switch/home
+// is unavailable. Fills out with Switch titles that have players > 0.
+bool fd_parse_online_counts(char *json, size_t len, fd_online_count *out, size_t cap, size_t *out_count);

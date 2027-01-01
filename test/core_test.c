@@ -640,6 +640,72 @@ static void test_glob(void) {
     CHECK(!fd_glob("a", NULL));
 }
 
+static void test_online_counts(void) {
+    fd_online_count out[8];
+    fd_home_event evs[4];
+    size_t n = 99, en = 99;
+    char *s = dupstr(
+        "{\"networks\":[{\"namespace\":\"switch\",\"players\":12}],\"players_online\":12,\"titles\":["
+        "{\"namespace\":\"switch\",\"players\":7,\"title_id\":\"01006a800016e000\"},"
+        "{\"namespace\":\"wiiu\",\"players\":5,\"title_id\":\"000500001010ec00\"},"
+        "{\"namespace\":\"switch\",\"players\":0,\"title_id\":\"0100152000022000\"},"
+        "{\"namespace\":\"switch\",\"players\":3,\"title_id\":\"01006A800016E000\"},"
+        "{\"namespace\":\"switch\",\"players\":2,\"title_id\":\"01009b90006dc000\"},"
+        "{\"namespace\":\"switch\",\"players\":4,\"title_id\":\"bad\"}"
+        "]}");
+    CHECK(fd_parse_online_counts(s, strlen(s), out, 8, &n));
+    CHECK(n == 2);
+    CHECK(out[0].title_id == 0x01006a800016e000ULL && out[0].players == 10 && out[0].flags == FD_TILE_SUPPORTED);
+    CHECK(out[1].title_id == 0x01009b90006dc000ULL && out[1].players == 2 && out[1].friends == 0);
+    free(s);
+
+    // Rich /api/v1/switch/home feed parsing
+    s = dupstr(
+        "{\"players_online\":15,\"titles\":["
+        "{\"title_id\":\"0100152000022000\",\"players\":12,\"supported\":true,\"event\":true},"
+        "{\"title_id\":\"01fe000000000000\",\"players\":0,\"ver\":\"0.7.1\"},"
+        "{\"title_id\":\"0100c2500fc20000\",\"players\":0,\"supported\":true}"
+        "],\"events\":[{\"id\":\"ev-1\",\"title_id\":\"0100152000022000\",\"title\":\"Weekend Cup\"}]}");
+    uint32_t patches[8];
+    CHECK(fd_parse_switch_home(s, strlen(s), patches, out, 8, &n, evs, 4, &en));
+    CHECK(n == 3 && en == 1);
+    CHECK(out[0].title_id == 0x0100152000022000ULL && out[0].players == 12 &&
+          (out[0].flags & FD_TILE_EVENT_LIVE) && (out[0].flags & FD_TILE_SUPPORTED));
+    CHECK(out[1].title_id == 0x01fe000000000000ULL && out[1].min_ver == fd_pack_version("0.7.1"));
+    CHECK(out[2].title_id == 0x0100c2500fc20000ULL && out[2].players == 0 && (out[2].flags & FD_TILE_SUPPORTED));
+    CHECK(strcmp(evs[0].id, "ev-1") == 0 && strcmp(evs[0].title, "Weekend Cup") == 0);
+    free(s);
+
+    // Version packing
+    CHECK(fd_pack_version("0.7.0") < fd_pack_version("0.7.1"));
+    CHECK(fd_pack_version("v1.10.0") > fd_pack_version("1.9.9"));
+    CHECK(fd_pack_version("invalid") == 0);
+
+    // Home settings INI parser & feature mask
+    fd_home_settings hs;
+    fd_home_settings_defaults(&hs);
+    CHECK(fd_home_settings_feature_mask(&hs) == FD_FEAT_DEFAULT);
+    fd_parse_home_settings(
+        "# comment\nbadges=0\nfriends=false\ntitle_banner=1\nevent_tags=yes\n"
+        "update_badges=off\nsupported_marks=1\ntoasts=0\nhome_theme=neon\n", &hs);
+    CHECK(!hs.badges && !hs.friends && hs.event_tags &&
+          !hs.update_badges && hs.supported_marks && !hs.toasts && hs.home_theme == 2);
+    // A legacy title_banner setting cannot re-enable reserved bit 1.
+    CHECK(fd_home_settings_feature_mask(&hs) == (FD_FEAT_EVENT_TAG | FD_FEAT_SUPPORTED_MARK));
+
+    s = dupstr("{\"players_online\":0,\"titles\":[]}");
+    CHECK(fd_parse_online_counts(s, strlen(s), out, 8, &n) && n == 0);
+    free(s);
+
+    s = dupstr("{\"players_online\":0}");
+    CHECK(!fd_parse_online_counts(s, strlen(s), out, 8, &n));
+    free(s);
+
+    s = dupstr("not json");
+    CHECK(!fd_parse_online_counts(s, strlen(s), out, 8, &n));
+    free(s);
+}
+
 int main(int argc, char **argv) {
     real_keys = fd_keys;
     real_count = fd_key_count;
@@ -656,6 +722,7 @@ int main(int argc, char **argv) {
     test_http();
     test_json_escapes();
     test_nro();
+    test_online_counts();
     printf("core_test: %d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;
 }

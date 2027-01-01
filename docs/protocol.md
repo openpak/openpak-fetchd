@@ -29,3 +29,37 @@ exactly as `console/openpak-nro` would, rewrites the block, and tells dns_mitm t
   `atmosphere/`, `bootloader/`, `sept/`, `emummc/`, `nintendo/`, `hbmenu.nro`, and traversal),
   streaming each file into a `.opktmp` file with a 16 KiB static buffer and incremental SHA-256,
   atomically renaming into place, and preserving user config files flagged `preserve=1`.
+
+## Live HOME features
+
+After the startup delay and first hosts cycle, normal operation refreshes HOME
+every 180 seconds while idle, with a 15-second retry after a failed sync.
+Stage mode exits before this step.
+
+- Fetch the same public `GET /api/v1/switch/home` for every console. No installed
+  title IDs or versions are sent for this check. On failure or invalid JSON,
+  use `GET /api/v1/status` for Switch player counts only.
+- With update badges enabled, compare each positive unsigned 32-bit `patch_ver`
+  against the highest local application or patch version for that title via
+  `ns:am2`. Check up to 160 application records and 16 metadata records per match.
+  A known installed version below the published version sets the update flag.
+  Missing versions, failed lookups and titles outside the public feed receive
+  no retail update flag. Ignore server-supplied `update` flags. The separate
+  `ver` field carries a packed homebrew version for the HOME consumer.
+- With friends enabled, combine presence across local profiles via `acc:u1`
+  and `friend:v` (20105, falling back to 20108), up to 64 friends per profile.
+- Send up to 256 records to `ams_mitm` via `sfdnsres` command 65002. The first
+  has title ID zero and carries the feature mask in the player field. Up to
+  255 titles follow. Each 16-byte record contains a u64 title ID, u32 player
+  count, u8 friend count, u8 flags (live event, update, supported) and u16
+  packed version. Global mask bit 1 is reserved. Legacy `title_banner` settings are ignored. An IPC failure is logged and the service continues.
+- Remember up to 16 live event IDs in memory. Seed silently on the first
+  successful sync, then send native notifications for newly seen events
+  through `ovln:snd` (tag 10001) when enabled.
+
+The service reads `/atmosphere/config/openpak/home_settings.ini` at each sync.
+Defaults are `badges=1`, `friends=1`, `event_tags=1`,
+`update_badges=1`, `supported_marks=0` and `toasts=1`. Set `update_badges=0`
+to skip local version checks. Disabling all six sends a configuration-only
+record without fetching the feed. The file `/atmosphere/openpak-fetchd.nobadges`
+overrides these settings and skips both the HOME fetch and command 65002.
